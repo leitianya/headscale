@@ -247,12 +247,12 @@ in
       };
     };
   };
-  preauth_keys = {
+  credentials = {
     revoked_retention = lib.mkOption {
       type = t.duration;
       default = "168h";
       description = ''
-        How long a revoked pre-auth key or OAuth client is kept retrievable before the background collector hard-deletes it. Keys still backing a node are kept until the node is deleted. A zero or negative duration disables the collector.
+        How long a revoked auth key, API key or OAuth client is kept readable, with its state revoked, before an hourly job removes it. An auth key that a node still refers to is kept until the node is deleted. A zero or negative duration keeps revoked records for ever.
       '';
       example = "720h";
     };
@@ -321,7 +321,7 @@ in
         type = lib.types.str;
         default = "";
         description = ''
-          The server's public IPv4 address, published in the DERP map so clients reach it without DNS. Empty publishes none.
+          The server's public IPv4 address. Clients connect to it instead of resolving the `server_url` hostname. Empty leaves them to DNS.
         '';
         example = "198.51.100.1";
       };
@@ -329,7 +329,7 @@ in
         type = lib.types.str;
         default = "";
         description = ''
-          The server's public IPv6 address, published in the DERP map so clients reach it without DNS. Empty publishes none.
+          The server's public IPv6 address, used like `derp.server.ipv4`.
         '';
         example = "2001:db8::1";
       };
@@ -977,6 +977,14 @@ in
       '';
       example = true;
     };
+    check_versions = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Reads the newest stable Tailscale client from https://pkgs.tailscale.com/stable/?mode=json at start and every six hours, for the `updateAvailable` of a node in the API. Set it to false for a server that must not call out, or that cannot reach the internet; `updateAvailable` is then always false. `disable_check_updates` is about Headscale's own version and does not change it.
+      '';
+      example = false;
+    };
   };
   tailsql = {
     enabled = lib.mkOption {
@@ -994,6 +1002,20 @@ in
         Holds the node's identity. Losing it registers a new node, `tailsql-1`, and leaves the old one for an admin to delete.
       '';
       example = "/srv/headscale/tailsql";
+    };
+  };
+  api = {
+    cors = {
+      allowed_origins = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = ''
+          The origins, `scheme://host[:port]`, whose pages may call `/api/headscale/v0` and `/api/v2` from a browser. Empty sends no CORS headers. `*` is not accepted: this is an admin API. `/api/v1` never sends CORS headers.
+        '';
+        example = [
+          "https://admin.example.com"
+        ];
+      };
     };
   };
   tuning = {

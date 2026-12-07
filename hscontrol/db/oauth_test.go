@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 // legacyArgon2idHash builds a PHC-encoded Argon2id hash in the form development
@@ -180,7 +181,7 @@ func TestVerifySecretGivesUpWhenLimiterBusy(t *testing.T) {
 	for range n {
 		select {
 		case got := <-results:
-			require.ErrorIs(t, got.err, errLegacyHashBusy)
+			require.ErrorIs(t, got.err, ErrLegacyHashBusy)
 			assert.False(t, got.needsRehash)
 		case <-deadline:
 			t.Fatal("legacy verification did not give up while the limiter was full")
@@ -215,7 +216,7 @@ func TestGenerateSecret(t *testing.T) {
 }
 
 func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient(
@@ -255,7 +256,7 @@ func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
 // authenticates under the tskey-client- alias, and that only a leading prefix
 // is recognised.
 func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient(
@@ -300,7 +301,7 @@ func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
 }
 
 func TestOAuthClientRevoke(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
@@ -335,7 +336,7 @@ func TestOAuthClientRevoke(t *testing.T) {
 	require.ErrorIs(t, db.RevokeOAuthClient("unknown"), ErrOAuthClientNotFound)
 
 	// The collector removes it once the retention window has passed.
-	n, err := db.DestroyRevokedOAuthClientsBefore(revoked.Revoked.Add(time.Second))
+	n, err := db.DestroyRevokedCredentialsBefore(revoked.Revoked.Add(time.Second))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n)
 
@@ -344,7 +345,7 @@ func TestOAuthClientRevoke(t *testing.T) {
 }
 
 func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
@@ -408,7 +409,7 @@ func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
 // longer exists (orphaned by a delete/revoke race) is rejected, even though the
 // token row itself is valid and unexpired.
 func TestAccessTokenRejectedWhenClientGone(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
@@ -463,7 +464,7 @@ func TestOAuthClientCreateRejectsUnknownScopes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			_, client, err := db.CreateOAuthClient(tt.scopes, []string{"tag:ci"}, "", nil)
@@ -487,7 +488,7 @@ func TestOAuthClientCreateRejectsUnknownScopes(t *testing.T) {
 // TestOAuthClientCreateReportsEveryUnknownScope asserts validation does not stop
 // at the first bad scope, so a caller can fix them all in one pass.
 func TestOAuthClientCreateReportsEveryUnknownScope(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, _, err = db.CreateOAuthClient(
@@ -543,7 +544,7 @@ func TestMintAccessTokenKeepsNewestPerClient(t *testing.T) {
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
-		db, err := newSQLiteTestDB()
+		db, err := newSQLiteTestDB(t)
 		require.NoError(t, err)
 
 		test(t, db)
@@ -551,4 +552,23 @@ func TestMintAccessTokenKeepsNewestPerClient(t *testing.T) {
 	t.Run("postgres", func(t *testing.T) {
 		test(t, newPostgresTestDB(t))
 	})
+}
+
+// TestOAuthClientMakerGone: a client whose maker was deleted while the
+// request ran is made, with no maker, as the maker's delete leaves the
+// clients it made.
+func TestOAuthClientMakerGone(t *testing.T) {
+	db, err := newSQLiteTestDB(t)
+	require.NoError(t, err)
+
+	gone := types.UserID(999)
+
+	stored, err := Write(db.DB, func(tx *gorm.DB) (*types.Credential, error) {
+		c, _, err := CreateOAuthClientFrom(tx, NewOAuthClient{Scopes: []string{"all"}, CreatedBy: &gone})
+
+		return c, err
+	})
+	require.NoError(t, err)
+	require.Nil(t, stored.UserID)
+	require.Nil(t, stored.User)
 }

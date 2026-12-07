@@ -15,6 +15,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
+	"runtime/pprof"
 	"slices"
 	"strconv"
 	"strings"
@@ -520,13 +522,13 @@ func TestSSHActionFollowUp_ReleasesConsumedSession(t *testing.T) {
 	authID, auth := f.mint(t)
 	auth.FinishAuth(types.AuthVerdict{})
 
-	_, ok := f.ns.headscale.state.GetAuthCacheEntry(authID)
+	_, ok := f.ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	require.True(t, ok, "approval must remain available until the client consumes it")
 
 	action := sshActionFromRecorder(t, f.followUp(t, authID))
 	require.True(t, action.Accept)
 
-	_, ok = f.ns.headscale.state.GetAuthCacheEntry(authID)
+	_, ok = f.ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	require.False(t, ok, "a consumed verdict must release its admission slot")
 }
 
@@ -574,7 +576,7 @@ func TestRegistrationHandler_BelowFloorLeavesNoStateChange(t *testing.T) {
 			}},
 			{"followup", tailcfg.RegisterRequest{
 				NodeKey:  key.NewNode().Public(),
-				Followup: "http://localhost:8080/register/" + authID.String(),
+				Followup: "http://localhost:8080/register/" + authID.Raw(),
 			}},
 			{"logout", tailcfg.RegisterRequest{
 				NodeKey: key.NewNode().Public(),
@@ -909,7 +911,7 @@ func TestSSHActionFollowUp_RejectsBindingMismatch(t *testing.T) {
 
 	url := fmt.Sprintf(
 		"/machine/ssh/action/%d/to/%d?local_user=%s&auth_id=%s",
-		srcOther.ID.Uint64(), dstOther.ID.Uint64(), sshTestLocalUser, authID.String(),
+		srcOther.ID.Uint64(), dstOther.ID.Uint64(), sshTestLocalUser, authID.Raw(),
 	)
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
 
@@ -1070,7 +1072,7 @@ func TestSSHActionFollowUp_RejectsVerdictAfterCheckRemoved(t *testing.T) {
 			// the policy changed while the user was authenticating.
 			action, err := ns.sshActionFollowUp(
 				t.Context(), zerolog.Nop(), &tailcfg.SSHAction{},
-				authID.String(), src.ID, dst.ID, tc.localUser,
+				authID.Raw(), src.ID, dst.ID, tc.localUser,
 			)
 			require.NoError(t, err)
 
@@ -1157,7 +1159,7 @@ func newSSHActionFollowUpRequest(t *testing.T, src, dst types.NodeID, authID typ
 	req := newSSHActionRequest(t, src, dst)
 
 	q := req.URL.Query()
-	q.Set("auth_id", authID.String())
+	q.Set("auth_id", authID.Raw())
 	req.URL.RawQuery = q.Encode()
 
 	return req
@@ -1183,10 +1185,10 @@ type sshVerdictFixture struct {
 	src, dst types.NodeID
 }
 
-func newSSHVerdictFixture(t *testing.T) *sshVerdictFixture {
+func newSSHVerdictFixture(t *testing.T, options ...func(*types.Config)) *sshVerdictFixture {
 	t.Helper()
 
-	app := createTestApp(t)
+	app := createTestApp(t, options...)
 	user := app.state.CreateUserForTest("ssh-verdict-user")
 	require.NoError(t, app.state.UpdatePolicyManagerUsersForTest())
 
@@ -1310,9 +1312,8 @@ func requireSSHHold(t *testing.T, action tailcfg.SSHAction) types.AuthID {
 }
 
 // TestSSHActionFollowUp_ConsumedVerdictNotReplayed guards the one-shot
-// verdict channel: after a follow-up consumed the verdict, a second follow-up
-// on the same auth_id must re-decide instead of reading the closed channel's
-// zero value, which Accept() reports as success.
+// check: after a follow-up consumed the verdict, a second follow-up on the
+// same auth_id must re-decide instead of acting on it again.
 func TestSSHActionFollowUp_ConsumedVerdictNotReplayed(t *testing.T) {
 	t.Parallel()
 
@@ -1500,6 +1501,21 @@ func TestSSHActionFollowUp_CancelRacingVerdictAtMostOnce(t *testing.T) {
 	}
 }
 
+// TestSSHActionFollowUp_ExpiryRejectsWaiter: expiry retires the session
+// itself, so the follow-up waiting on it is refused rather than re-delegated.
+func TestSSHActionFollowUp_ExpiryRejectsWaiter(t *testing.T) {
+	t.Parallel()
+
+	f := newSSHVerdictFixture(t, func(cfg *types.Config) {
+		cfg.Tuning.RegisterCacheExpiration = 2 * time.Second
+	})
+	authID, _ := f.mint(t)
+
+	action := sshActionFromRecorder(t, f.followUp(t, authID))
+	assert.True(t, action.Reject, "expiry must refuse the waiter, got %+v", action)
+	assert.Empty(t, action.HoldAndDelegate)
+}
+
 // TestSSHActionFollowUp_LostResponseRedecides: the client never saw the
 // Accept (dropped response) and retries. The retry must re-decide through a
 // fresh session, which then completes normally.
@@ -1524,6 +1540,56 @@ func TestSSHActionFollowUp_LostResponseRedecides(t *testing.T) {
 	final := sshActionFromRecorder(t, f.followUp(t, freshID))
 	assert.True(t, carriesSSHVerdict(final, true),
 		"fresh session must complete with its verdict, got %+v", final)
+}
+
+// TestSSHActionFollowUp_RetiresOnlyItsOwnSession: a follow-up acts on the
+// request whose verdict it read. A different request admitted under the same
+// auth_id meanwhile is neither consumed nor expired by it.
+func TestSSHActionFollowUp_RetiresOnlyItsOwnSession(t *testing.T) {
+	t.Parallel()
+
+	f := newSSHVerdictFixture(t)
+	authID, auth := f.mint(t)
+
+	// Claimed, the request leaves the cache undecided, as one whose approval
+	// is in flight when it expires.
+	require.True(t, auth.Claim())
+
+	gid := make(chan string, 1)
+	done := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() {
+		buf := make([]byte, 64)
+		gid <- strings.Fields(string(buf[:runtime.Stack(buf, false)]))[1]
+
+		done <- f.followUp(t, authID)
+	}()
+
+	parked := "goroutine " + <-gid + " [select"
+
+	require.Eventually(t, func() bool {
+		var buf bytes.Buffer
+
+		require.NoError(t, pprof.Lookup("goroutine").WriteTo(&buf, 2))
+
+		return strings.Contains(buf.String(), parked)
+	}, 5*time.Second, time.Millisecond, "the follow-up never waited on the session")
+
+	f.ns.headscale.state.DeleteAuthCacheEntryForTest(authID)
+
+	replacement := types.NewSSHCheckAuthRequest(f.src, f.dst)
+	require.NoError(t, f.ns.headscale.state.SetAuthCacheEntry(authID, replacement))
+
+	auth.Deliver(types.AuthVerdict{})
+
+	requireSSHHold(t, sshActionFromRecorder(t, <-done))
+
+	cached, ok := f.ns.headscale.state.GetAuthCacheEntry(authID)
+	require.True(t, ok, "the replacement must still be pending")
+	assert.Same(t, replacement, cached)
+
+	_, recorded := f.ns.headscale.state.GetLastSSHAuth(f.src, f.dst)
+	assert.False(t, recorded, "a retired session's verdict must not record auth")
 }
 
 // newMapRequest builds a streaming [tailcfg.MapRequest] POST for
@@ -1621,7 +1687,8 @@ func setDNSTestApp(t *testing.T) (*Headscale, *dnstest.Provider) {
 
 	provider := &dnstest.Provider{}
 	app.challenges = dns.NewChallenges(provider, setDNSZone, nil, 0)
-	t.Cleanup(app.challenges.Close)
+
+	t.Cleanup(func() { app.challenges.Close(context.Background()) })
 
 	return app, provider
 }
@@ -1886,7 +1953,7 @@ func TestSetDNSHandlerProviderErrors(t *testing.T) {
 	renamed.Name = "_acme-challenge.renamed." + setDNSZone
 	assert.Equal(t, http.StatusTooManyRequests, setDNS(t, ns, renamed).Code)
 
-	app.challenges.Close()
+	app.challenges.Close(t.Context())
 	assert.Equal(t, http.StatusServiceUnavailable, setDNS(t, ns, renamed).Code)
 }
 
@@ -2107,7 +2174,7 @@ func TestRegistrationHandler_ValidatesClientReport(t *testing.T) {
 		ns := &noiseServer{headscale: app, machineKey: key.NewMachine().Public()}
 		rec := serveRegister(t, ns, tailcfg.RegisterRequest{
 			Version: tailcfg.CurrentCapabilityVersion, NodeKey: key.NewNode().Public(),
-			Followup: "http://localhost:8080/register/" + types.MustAuthID().String(),
+			Followup: "http://localhost:8080/register/" + types.MustAuthID().Raw(),
 			Auth:     &tailcfg.RegisterResponseAuth{AuthKey: "unused-followup-key"},
 			Hostinfo: &tailcfg.Hostinfo{
 				Hostname: "followup-node", OS: "linux", RequestTags: []string{"tag:test"},
@@ -2404,7 +2471,7 @@ func TestSSHActionFollowUp_ParksOneRequestPerSession(t *testing.T) {
 		go func() {
 			action, err := ns.sshActionFollowUp(
 				t.Context(), zerolog.Nop(), &tailcfg.SSHAction{},
-				authID.String(), src.ID, dst.ID, sshTestLocalUser,
+				authID.Raw(), src.ID, dst.ID, sshTestLocalUser,
 			)
 			answered <- answer{action, err}
 		}()
@@ -2573,4 +2640,46 @@ func TestC2NResponseHandler_BrokenBody(t *testing.T) {
 	ns.C2NResponseHandler(rec, req)
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+// TestTunnelsCloseWaitsForHandlers: closing the tunnels waits for the
+// requests already running on them, which may write state, and refuses new
+// ones, so none outlives Serve.
+func TestTunnelsCloseWaitsForHandlers(t *testing.T) {
+	var tun tunnels
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := tun.handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		<-release
+	}))
+
+	go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+
+	<-entered
+
+	closed := make(chan struct{})
+
+	go func() {
+		tun.closeAll(t.Context())
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+		t.Fatal("closeAll returned while a handler ran")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closeAll did not return after the handler ended")
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }

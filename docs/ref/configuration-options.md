@@ -301,7 +301,7 @@ Replaces `noise_private_key_path` ([removed](#noise_private_key_path)).
 
 ## `prefixes` { #prefixes data-toc-label="prefixes" }
 
-The IP ranges node addresses are allocated from. Keep at least one of [`prefixes.v4`](#prefixes.v4) and [`prefixes.v6`](#prefixes.v6). Use the Tailscale ranges, `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, or ranges inside them: the client assumes them, and other ranges are unsupported.
+The IP ranges node addresses are allocated from. Keep at least one of [`prefixes.v4`](#prefixes.v4) and [`prefixes.v6`](#prefixes.v6). Use the Tailscale ranges, `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, or ranges inside them: the client assumes them, and headscale refuses other ranges.
 
 ??? example "All `prefixes` keys and defaults"
 
@@ -724,43 +724,47 @@ The maximum time to wait for a probe response before declaring a node unhealthy;
     services.headscale.settings.node.routes.ha.probe_timeout = "3s";
     ```
 
-## `preauth_keys` { #preauth_keys data-toc-label="preauth_keys" }
+## `credentials` { #credentials data-toc-label="credentials" }
 
-Covers the cleanup of revoked pre-auth keys. See [Pre authenticated key](registration.md#pre-authenticated-key).
+Covers the removal of revoked auth keys, API keys and OAuth clients.
 
-??? example "All `preauth_keys` keys and defaults"
+Replaces `preauth_keys` ([removed](#preauth_keys)).
+
+??? example "All `credentials` keys and defaults"
 
     ```yaml
-    preauth_keys:
+    credentials:
       revoked_retention: 168h
     ```
 
-### `preauth_keys.revoked_retention` { #preauth_keys.revoked_retention data-toc-label="revoked_retention" }
+### `credentials.revoked_retention` { #credentials.revoked_retention data-toc-label="revoked_retention" }
 
 - **Type:** [duration](#type-duration)
 - **Default:** `168h`
-- **Env:** `HEADSCALE_PREAUTH_KEYS_REVOKED_RETENTION`
+- **Env:** `HEADSCALE_CREDENTIALS_REVOKED_RETENTION`
 
-How long a revoked pre-auth key or OAuth client is kept retrievable before the background collector hard-deletes it. Keys still backing a node are kept until the node is deleted. A zero or negative duration disables the collector.
+How long a revoked auth key, API key or OAuth client is kept readable, with its state revoked, before an hourly job removes it. An auth key that a node still refers to is kept until the node is deleted. A zero or negative duration keeps revoked records for ever.
 
 === "YAML"
 
     ```yaml
-    preauth_keys:
+    credentials:
       revoked_retention: 720h
     ```
 
 === "Environment"
 
     ```shell
-    export HEADSCALE_PREAUTH_KEYS_REVOKED_RETENTION=720h
+    export HEADSCALE_CREDENTIALS_REVOKED_RETENTION=720h
     ```
 
 === "NixOS"
 
     ```nix
-    services.headscale.settings.preauth_keys.revoked_retention = "720h";
+    services.headscale.settings.credentials.revoked_retention = "720h";
     ```
+
+Replaces `preauth_keys.revoked_retention` ([removed](#preauth_keys.revoked_retention)).
 
 ## `derp` { #derp data-toc-label="derp" }
 
@@ -1011,7 +1015,7 @@ The file holding the DERP server's private key, relative to the configuration fi
 - **Default:** `""`
 - **Env:** `HEADSCALE_DERP_SERVER_IPV4`
 
-The server's public IPv4 address, published in the DERP map so clients reach it without DNS. Empty publishes none.
+The server's public IPv4 address. Clients connect to it instead of resolving the [`server_url`](#server_url) hostname. Empty leaves them to DNS.
 
 === "YAML"
 
@@ -1039,7 +1043,7 @@ The server's public IPv4 address, published in the DERP map so clients reach it 
 - **Default:** `""`
 - **Env:** `HEADSCALE_DERP_SERVER_IPV6`
 
-The server's public IPv6 address, published in the DERP map so clients reach it without DNS. Empty publishes none.
+The server's public IPv6 address, used like [`derp.server.ipv4`](#derp.server.ipv4).
 
 === "YAML"
 
@@ -2262,14 +2266,15 @@ The servers asked for the zone's nameservers, each an IP or host with an optiona
 
 The DNS provider that writes challenge records: `name` selects it, the other keys are its settings. Keys are lowercased on load, at every depth; two that differ only in case are an error. Any setting may be `file:<path>` to read it from a file; a non-string one, such as acme-dns `config`, is the JSON in it. `headscale generate config --running` and `/debug/config` show `name` and `file:` references; every other setting is `<redacted>`, as any may be a credential. See [DNS-01 challenge provider](dns.md#dns-01-challenge-provider) to set a provider up, acme-dns included, and to set it from environment variables.
 
-| Provider     | Settings                                                    |
-| ------------ | ----------------------------------------------------------- |
-| `acmedns`    | `config`, `password`, `server_url`, `subdomain`, `username` |
-| `cloudflare` | `api_token`, `zone_token`                                   |
-| `gigahost`   | `api_key`                                                   |
-| `hetzner`    | `api_token`                                                 |
-| `powerdns`   | `api_token`, `debug`, `server_id`, `server_url`             |
-| `rfc2136`    | `key`, `key_alg`, `key_name`, `server`                      |
+| Provider         | Settings                                                    |
+| ---------------- | ----------------------------------------------------------- |
+| `acmedns`        | `config`, `password`, `server_url`, `subdomain`, `username` |
+| `cloudflare`     | `api_token`, `zone_token`                                   |
+| `gigahost`       | `api_key`                                                   |
+| `googleclouddns` | `gcp_application_default`, `gcp_project`                    |
+| `hetzner`        | `api_token`                                                 |
+| `powerdns`       | `api_token`, `debug`, `server_id`, `server_url`             |
+| `rfc2136`        | `key`, `key_alg`, `key_name`, `server`                      |
 
 Each text setting can also be set on its own as `HEADSCALE_DNS_CHALLENGE_PROVIDER_<SETTING>`, e.g. `HEADSCALE_DNS_CHALLENGE_PROVIDER_API_KEY`, which wins over the same setting in `HEADSCALE_DNS_CHALLENGE_PROVIDER` and in the configuration file. An object setting, such as the `config` of `acmedns`, goes inside the JSON object of `HEADSCALE_DNS_CHALLENGE_PROVIDER`, or in a JSON file that its own variable names with `file:<path>`. See [Environment variables](dns.md#environment-variables).
 
@@ -3088,6 +3093,7 @@ The tailnet-wide default for client auto-updates.
     ```yaml
     auto_update:
       enabled: false
+      check_versions: true
     ```
 
 ### `auto_update.enabled` { #auto_update.enabled data-toc-label="enabled" }
@@ -3115,6 +3121,33 @@ Makes auto-update the default for clients that have not chosen locally. Clients 
 
     ```nix
     services.headscale.settings.auto_update.enabled = true;
+    ```
+
+### `auto_update.check_versions` { #auto_update.check_versions data-toc-label="check_versions" }
+
+- **Type:** [boolean](#type-boolean)
+- **Default:** `true`
+- **Env:** `HEADSCALE_AUTO_UPDATE_CHECK_VERSIONS`
+
+Reads the newest stable Tailscale client from https://pkgs.tailscale.com/stable/?mode=json at start and every six hours, for the `updateAvailable` of a node in the API. Set it to false for a server that must not call out, or that cannot reach the internet; `updateAvailable` is then always false. [`disable_check_updates`](#disable_check_updates) is about Headscale's own version and does not change it.
+
+=== "YAML"
+
+    ```yaml
+    auto_update:
+      check_versions: false
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_AUTO_UPDATE_CHECK_VERSIONS=false
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.auto_update.check_versions = false;
     ```
 
 ## `tailsql` { #tailsql data-toc-label="tailsql" }
@@ -3279,6 +3312,61 @@ Skips TLS certificate verification of [`cli.address`](#cli.address).
 
     ```shell
     export HEADSCALE_CLI_INSECURE=true
+    ```
+
+## `api` { #api data-toc-label="api" }
+
+Covers the HTTP APIs the server answers. See [API](api.md).
+
+??? example "All `api` keys and defaults"
+
+    ```yaml
+    api:
+      cors:
+        allowed_origins: []
+    ```
+
+### `api.cors` { #api.cors data-toc-label="cors" }
+
+Which web pages in a browser may call the API.
+
+??? example "All `api.cors` keys and defaults"
+
+    ```yaml
+    api:
+      cors:
+        allowed_origins: []
+    ```
+
+#### `api.cors.allowed_origins` { #api.cors.allowed_origins data-toc-label="allowed_origins" }
+
+- **Type:** [list of strings](#type-list)
+- **Default:** `[]`
+- **Env:** `HEADSCALE_API_CORS_ALLOWED_ORIGINS` ([space-separated or JSON array](#env))
+
+The origins, `scheme://host[:port]`, whose pages may call `/api/headscale/v0` and `/api/v2` from a browser. Empty sends no CORS headers. `*` is not accepted: this is an admin API. `/api/v1` never sends CORS headers.
+
+=== "YAML"
+
+    ```yaml
+    api:
+      cors:
+        allowed_origins:
+          - https://admin.example.com
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_API_CORS_ALLOWED_ORIGINS='["https://admin.example.com"]'
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.api.cors.allowed_origins = [
+      "https://admin.example.com"
+    ];
     ```
 
 ## `tuning` { #tuning data-toc-label="tuning" }
@@ -3539,6 +3627,8 @@ one logs a warning, each saying what to do instead, as the table does.
 | <span id="oidc.namespace"></span>`oidc.namespace`                                             | 0.30       | remove `oidc.namespace`; see the CHANGELOG for context                                                                                                                                                                                         |
 | <span id="oidc.strip_email_domain"></span>`oidc.strip_email_domain`                           | 0.26       | remove `oidc.strip_email_domain`; see the CHANGELOG for context                                                                                                                                                                                |
 | <span id="oidc.user"></span>`oidc.user`                                                       | 0.30       | remove `oidc.user`; see the CHANGELOG for context                                                                                                                                                                                              |
+| <span id="preauth_keys"></span>`preauth_keys`                                                 | 0.30       | move preauth_keys.revoked_retention to [`credentials.revoked_retention`](#credentials.revoked_retention)                                                                                                                                       |
+| <span id="preauth_keys.revoked_retention"></span>`preauth_keys.revoked_retention`             | 0.30       | use [`credentials.revoked_retention`](#credentials.revoked_retention)                                                                                                                                                                          |
 | <span id="private_key_path"></span>`private_key_path`                                         | 0.23       | use [`noise.private_key_path`](#noise.private_key_path)                                                                                                                                                                                        |
 | <span id="randomize_client_port"></span>`randomize_client_port`                               | 0.29       | set "randomizeClientPort": true at the top level of the policy file, or grant the cap per node via a "nodeAttrs" entry                                                                                                                         |
 | <span id="tls_cert_path"></span>`tls_cert_path`                                               | 0.30       | use [`tls.cert_path`](#tls.cert_path)                                                                                                                                                                                                          |

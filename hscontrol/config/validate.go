@@ -4,13 +4,17 @@ import (
 	"encoding"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/types"
@@ -18,7 +22,10 @@ import (
 	"tailscale.com/util/dnsname"
 )
 
-const dnsDocsURL = "https://headscale.net/stable/ref/dns/"
+const (
+	dnsDocsURL      = "https://headscale.net/stable/ref/dns/"
+	prefixesDocsURL = "https://headscale.net/stable/about/faq/#how-can-i-migrate-back-to-the-recommended-ip-prefixes"
+)
 
 var (
 	errOIDCClientIDRequired     = errors.New("oidc.client_id is required when oidc.issuer is set")
@@ -36,6 +43,7 @@ func Validate(c *types.Config) error {
 	v := &configValidator{}
 
 	validateValues(c, v)
+	validateNotRedacted(c, v)
 
 	// OIDC is activated by setting oidc.issuer (see app.go), not by a
 	// dedicated oidc.enabled key. Gate validation on the real activation
@@ -230,6 +238,7 @@ func Validate(c *types.Config) error {
 	validateCertificates(c, v)
 	validatePrefixes(c, v)
 	validateDNSProvider(c, v)
+	validateCORS(c, v)
 
 	// BaseDomain cannot be the same as the server URL.
 	// This is because Tailscale takes over the domain in BaseDomain,
@@ -273,6 +282,65 @@ func validateValues(c *types.Config, v *configValidator) {
 			validateValue(v, key, elem)
 		}
 	}
+}
+
+// redactedValue is what a redacted copy of a configuration, as generate
+// config --running prints one, holds in place of a secret.
+const redactedValue = "<redacted>"
+
+// validateNotRedacted refuses a secret that is the placeholder of a redacted
+// copy: a server would start on it, then fail at its first connection to the
+// database or login, and be restarted for ever. Only the server's keys: the
+// redacted copy has no cli section.
+func validateNotRedacted(c *types.Config, v *configValidator) {
+	add := func(key string) {
+		v.Add(&types.ConfigError{
+			Reason: key + " is " + redactedValue + ": this is a redacted copy of a configuration",
+			Hint:   "set " + key + " to its real value, or to file:<path>",
+		})
+	}
+
+	for _, f := range types.ConfigFields(c) {
+		if clientOnly(f.Path) {
+			continue
+		}
+
+		if s, ok := reflect.TypeAssert[types.Secret](f.Value); ok && s == redactedValue {
+			add(f.Path)
+		}
+
+		if f.Path == providerKey {
+			for _, key := range redactedLeaves(f.Path, f.Value.Interface()) {
+				add(key)
+			}
+		}
+	}
+}
+
+// redactedLeaves are the keys below path whose value is the placeholder.
+func redactedLeaves(path string, v any) []string {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make([]string, 0, len(x))
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			out = append(out, redactedLeaves(path+"."+k, x[k])...)
+		}
+
+		return out
+	case []any:
+		out := make([]string, 0, len(x))
+		for i, e := range x {
+			out = append(out, redactedLeaves(fmt.Sprintf("%s[%d]", path, i), e)...)
+		}
+
+		return out
+	case string:
+		if x == redactedValue {
+			return []string{path}
+		}
+	}
+
+	return nil
 }
 
 func validateValue(v *configValidator, key string, val reflect.Value) {
@@ -336,6 +404,112 @@ func validateValue(v *configValidator, key string, val reflect.Value) {
 	}
 
 	v.Add(&ce)
+}
+
+// validateCORS records each allowed origin that a browser would never send
+// in Origin. Matching is exact, so such an entry would silently never match.
+func validateCORS(c *types.Config, v *configValidator) {
+	for i, o := range c.API.CORS.AllowedOrigins {
+		why := originProblem(o)
+		if why == "" {
+			continue
+		}
+
+		key := fmt.Sprintf("api.cors.allowed_origins[%d]", i)
+		v.Add(&types.ConfigError{
+			Reason: key + " is not an origin: " + why,
+			// An origin may carry userinfo by mistake; never print it.
+			Current: []types.KV{{Key: key, Value: types.HTTPURL(o).Redacted()}},
+			Hint:    `write it as a browser sends it: scheme, host, and the port only when not the default, e.g. "https://admin.example.com"`,
+		})
+	}
+}
+
+// originProblem says why o is not scheme://host[:port] as a browser
+// serializes it, or "" when it is.
+func originProblem(o string) string {
+	u, err := url.Parse(o)
+
+	switch {
+	case err != nil:
+		return "it does not parse"
+	case strings.Contains(o, "*"):
+		return "a wildcard is not allowed; list each origin"
+	case u.Scheme != "http" && u.Scheme != "https":
+		return "the scheme must be http or https"
+	case u.Hostname() == "":
+		return "it has no host"
+	case strings.ContainsFunc(u.Hostname(), func(r rune) bool { return r > unicode.MaxASCII }):
+		return "a browser sends a host that is not ASCII in its xn-- form"
+	case u.User != nil, u.Path != "", u.ForceQuery, u.RawQuery != "", strings.Contains(o, "#"):
+		return "it has more than scheme, host and port"
+	case strings.HasSuffix(u.Host, ":"):
+		return "the port is empty"
+	}
+
+	if why := addressProblem(u.Host, u.Hostname()); why != "" {
+		return why
+	}
+
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+
+		switch {
+		case err != nil || n < 1 || n > 65535:
+			return "the port is not a number from 1 to 65535"
+		case strings.HasPrefix(port, "0"):
+			return "a browser sends the port without leading zeros"
+		case (u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80):
+			return "a browser leaves out the default port " + port
+		}
+	}
+
+	return ""
+}
+
+// addressProblem says why host, an IP address, is not written as a browser
+// serializes it (WHATWG URL), or "" when it is or host is a domain. Origins
+// are compared as text, so another spelling of an address never matches.
+func addressProblem(hostport, host string) string {
+	if strings.HasPrefix(hostport, "[") {
+		addr, err := netip.ParseAddr(host)
+
+		switch {
+		case err != nil || !addr.Is6():
+			return "the IPv6 address does not parse"
+		case addr.Zone() != "":
+			return "a browser sends no zone"
+		case addr.Is4In6():
+			// A browser writes it in hex, netip dotted; neither is worth matching.
+			return "write the IPv4 address, not its IPv4-mapped IPv6 form"
+		}
+
+		// netip writes RFC 5952 text, as a browser serializes the address.
+		if want := addr.String(); !strings.EqualFold(host, want) {
+			return "a browser sends the address as [" + want + "]"
+		}
+
+		return ""
+	}
+
+	// A browser reads a host whose last label is a number (WHATWG "ends in
+	// a number": all digits, or 0x and hex digits) as an IPv4 address, in
+	// any of the forms inet_aton takes, and sends it as four decimal numbers.
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+
+	last := labels[len(labels)-1]
+	hex, isHex := strings.CutPrefix(strings.ToLower(last), "0x")
+
+	if strings.Trim(last, "0123456789") != "" && (!isHex || strings.Trim(hex, "0123456789abcdef") != "") {
+		return ""
+	}
+
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is4() || addr.String() != host {
+		return "a browser reads the host as an IPv4 address; write it as four decimal numbers, as it sends it"
+	}
+
+	return ""
 }
 
 // validatePolicy records a ConfigError for an unset policy.mode: startup
@@ -416,6 +590,30 @@ func validateDERP(c *types.Config, v *configValidator) {
 			Hint: `set derp.server.stun_listen_addr (e.g. "0.0.0.0:3478"), or set derp.server.enabled: false`,
 			See:  "https://headscale.net/stable/ref/derp/",
 		})
+	}
+
+	// Clients read anything but an address of the family as "skip this
+	// family", and do not fall back to resolving the hostname.
+	for _, a := range []struct {
+		key, value, family string
+		is                 func(netip.Addr) bool
+	}{
+		{"derp.server.ipv4", server.IPv4, "IPv4", netip.Addr.Is4},
+		{"derp.server.ipv6", server.IPv6, "IPv6", netip.Addr.Is6},
+	} {
+		if a.value == "" {
+			continue
+		}
+
+		addr, err := netip.ParseAddr(a.value)
+		if err != nil || !a.is(addr) {
+			v.Add(&types.ConfigError{
+				Reason:  a.key + " is not an " + a.family + " address",
+				Current: []types.KV{{Key: a.key, Value: a.value}},
+				Hint:    "set " + a.key + " to the server's public " + a.family + " address, or leave it empty: clients then resolve the server_url hostname",
+				See:     "https://headscale.net/stable/ref/derp/",
+			})
+		}
 	}
 
 	derpKey, noiseKey := server.PrivateKeyPath, c.Noise.PrivateKeyPath
@@ -671,7 +869,8 @@ func validateCertificates(c *types.Config, v *configValidator) {
 }
 
 // validatePrefixes records ConfigErrors for a catch-all trusted proxy, no
-// node range, and no allocation strategy.
+// node range, a node range outside the Tailscale ranges, and no allocation
+// strategy.
 func validatePrefixes(c *types.Config, v *configValidator) {
 	// 0.0.0.0/0 and ::/0 defeat the peer-trust gate and almost always
 	// indicate misconfiguration.
@@ -699,6 +898,40 @@ func validatePrefixes(c *types.Config, v *configValidator) {
 			},
 			Hint:  `set at least one of prefixes.v4 (default: "100.64.0.0/10") or prefixes.v6 (default: "fd7a:115c:a1e0::/48")`,
 			Cause: types.ErrNoPrefixConfigured,
+		})
+	}
+
+	for _, p := range []struct {
+		key    string
+		prefix *netip.Prefix
+		within netip.Prefix
+	}{
+		{"prefixes.v4", c.Prefixes.V4, tsaddr.CGNATRange()},
+		{"prefixes.v6", c.Prefixes.V6, tsaddr.TailscaleULARange()},
+	} {
+		if p.prefix == nil || !p.prefix.IsValid() {
+			continue
+		}
+
+		// The Tailscale client assumes its addresses come from these ranges,
+		// and the allocator never hands out one in the ChromeOS block.
+		var reason string
+
+		switch {
+		case outsideRange(*p.prefix, p.within):
+			reason = fmt.Sprintf("%s is outside %s", p.key, p.within)
+		case !outsideRange(*p.prefix, tsaddr.ChromeOSVMRange()):
+			reason = fmt.Sprintf("%s is inside %s, which Tailscale reserves for ChromeOS VMs", p.key, tsaddr.ChromeOSVMRange())
+		default:
+			continue
+		}
+
+		v.Add(&types.ConfigError{
+			Reason:  reason,
+			Current: []types.KV{{Key: p.key, Value: p.prefix.String()}},
+			Hint:    fmt.Sprintf("use %s or a range inside it; nodes already holding other addresses must be given new ones", p.within),
+			See:     prefixesDocsURL,
+			Cause:   types.ErrPrefixOutsideTailscaleRanges,
 		})
 	}
 
@@ -777,28 +1010,6 @@ func Warnings(c *types.Config) []string {
 		// Only a warning: something in front of headscale may redirect the
 		// traffic (e.g. an iptables rule).
 		warnings = append(warnings, "Warning: when using tls.acme.hostname with TLS-ALPN-01 as challenge type, headscale must be reachable on port 443, i.e. listen_addr should probably end in :443")
-	}
-
-	if v4, v6 := c.Prefixes.V4, c.Prefixes.V6; (v4 != nil && outsideRange(*v4, tsaddr.CGNATRange())) ||
-		(v6 != nil && outsideRange(*v6, tsaddr.TailscaleULARange())) {
-		warnings = append(warnings, bannerText([]string{
-			"You have overridden the default Headscale IP prefixes",
-			"with a range outside of the standard CGNAT and/or ULA",
-			"ranges. This is NOT a supported configuration.",
-			"",
-			"Using subsets of the default ranges (100.64.0.0/10 for",
-			"IPv4, fd7a:115c:a1e0::/48 for IPv6) is fine. Using",
-			"ranges outside of these will cause undefined behaviour",
-			"as the Tailscale client is NOT designed to operate on",
-			"any other ranges.",
-			"",
-			"Please revert your prefixes to subsets of the standard",
-			"ranges as described in the example configuration.",
-			"",
-			"Any issue raised using a range outside of the",
-			"supported range will be labelled as wontfix",
-			"and closed.",
-		}))
 	}
 
 	return append(warnings, c.DNSConfig.NameserverWarnings()...)
@@ -934,34 +1145,6 @@ func validateListenerCollisions(c *types.Config, v *configValidator) {
 			})
 		}
 	}
-}
-
-// bannerText wraps lines in an ASCII-art box with a "Warning!" header, for
-// critical configuration issues that users must not ignore.
-func bannerText(lines []string) string {
-	var b strings.Builder
-
-	b.WriteString("\n")
-	b.WriteString("################################################################\n")
-	b.WriteString("###      __          __              _             _         ###\n")
-	b.WriteString("###      \\ \\        / /             (_)           | |        ###\n")
-	b.WriteString("###       \\ \\  /\\  / /_ _ _ __ _ __  _ _ __   __ _| |        ###\n")
-	b.WriteString("###        \\ \\/  \\/ / _` | '__| '_ \\| | '_ \\ / _` | |        ###\n")
-	b.WriteString("###         \\  /\\  / (_| | |  | | | | | | | | (_| |_|        ###\n")
-	b.WriteString("###          \\/  \\/ \\__,_|_|  |_| |_|_|_| |_|\\__, (_)        ###\n")
-	b.WriteString("###                                           __/ |          ###\n")
-	b.WriteString("###                                          |___/           ###\n")
-	b.WriteString("################################################################\n")
-	b.WriteString("###                                                          ###\n")
-
-	for _, line := range lines {
-		fmt.Fprintf(&b, "###  %-54s  ###\n", line)
-	}
-
-	b.WriteString("###                                                          ###\n")
-	b.WriteString("################################################################")
-
-	return b.String()
 }
 
 // addServerURLConfigError pushes a structured ConfigError onto v for

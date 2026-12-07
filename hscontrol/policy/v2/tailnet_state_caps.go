@@ -43,7 +43,7 @@ func PeerCapMap(peer types.NodeView, peerSelfCaps tailcfg.NodeCapMap) tailcfg.No
 	// clients hide the exit-node list without a suggestion. A policy
 	// value, if any, wins. Approval gating prevents the suggestion from
 	// following an advertised-but-not-yet-trusted node.
-	if !peer.IsExitNode() {
+	if len(peer.OfferedExitRoutes()) == 0 {
 		return nil
 	}
 
@@ -127,6 +127,11 @@ var unmodelledTailnetStateCaps = []nodecap.Cap{
 	// policy-driven. Client reads via
 	// [tailscale.com/control/controlknobs.Knobs.UpdateFromNodeAttributes].
 	nodecap.ProbeUDPLifetime,
+
+	// [tailcfg.NodeAttrNeverGSOEqualTail]: has the Linux UDP send path
+	// avoid GSO batches of equal-length fragments, which some kernels
+	// mangle. A mitigation SaaS switches on tailnet-wide; not policy.
+	nodecap.NeverGSOEqualTail,
 
 	// [tailcfg.NodeAttrSSHBehaviorV1]: picks the embedded SSH server's
 	// older path on a root-run Linux daemon: no su, in-process SFTP, no

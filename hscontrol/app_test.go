@@ -2,120 +2,25 @@ package hscontrol
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"syscall"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/config"
 	"github.com/juanfont/headscale/hscontrol/dns"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/libdns/cloudflare"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestSecurityHeaders(t *testing.T) {
-	handler := securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
-	handler.ServeHTTP(rec, req)
-
-	h := rec.Result().Header
-	assert.Equal(t, "DENY", h.Get("X-Frame-Options"))
-	assert.Equal(t, "frame-ancestors 'none'", h.Get("Content-Security-Policy"))
-	assert.Equal(t, "nosniff", h.Get("X-Content-Type-Options"))
-	assert.Equal(t, "no-referrer", h.Get("Referrer-Policy"))
-}
-
-func TestDebugHostGuard(t *testing.T) {
-	app := createTestApp(t)
-	app.cfg.ServerURL = "https://Control.Example.COM:443/headscale"
-	app.cfg.MetricsAddr = "Debug.Internal:9090"
-	app.cfg.DNSConfig.BaseDomain = "tailnet.invalid"
-	handler := app.debugHTTPServer().Handler
-
-	for _, tt := range []struct {
-		name   string
-		host   string
-		path   string
-		status int
-	}{
-		{name: "localhost", host: "localhost:9090", path: "/debug/", status: http.StatusOK},
-		{name: "localhost case and dot", host: "LOCALhost.", path: "/debug/", status: http.StatusOK},
-		{name: "IPv4", host: "127.0.0.1:9090", path: "/debug/", status: http.StatusOK},
-		{name: "IPv6", host: "[::1]", path: "/debug/", status: http.StatusOK},
-		{name: "IPv6 port", host: "[::1]:9090", path: "/debug/", status: http.StatusOK},
-		{name: "tailnet IP", host: "100.64.0.1:9090", path: "/debug/", status: http.StatusOK},
-		{name: "private IP", host: "192.168.0.1:9090", path: "/debug/", status: http.StatusOK},
-		{name: "server URL host", host: "CoNtRoL.ExAmPlE.CoM.:9090", path: "/debug/", status: http.StatusOK},
-		{name: "metrics listen host", host: "DEBUG.INTERNAL.:9090", path: "/debug/", status: http.StatusOK},
-		{name: "unknown host", host: "unknown.example", path: "/debug/", status: http.StatusForbidden},
-		{name: "localhost suffix", host: "localhost.remote.example", path: "/debug/", status: http.StatusForbidden},
-		{name: "server suffix", host: "control.example.com.remote", path: "/debug/", status: http.StatusForbidden},
-		{name: "empty host", host: "", path: "/debug/", status: http.StatusForbidden},
-		{name: "base domain", host: "tailnet.invalid", path: "/debug/", status: http.StatusForbidden},
-		{name: "base domain child", host: "node.tailnet.invalid", path: "/debug/", status: http.StatusForbidden},
-		{name: "custom debug handler", host: "unknown.example", path: "/debug/overview", status: http.StatusForbidden},
-		{name: "pprof", host: "unknown.example", path: "/debug/pprof/", status: http.StatusForbidden},
-		{name: "statsviz", host: "unknown.example", path: "/debug/statsviz/", status: http.StatusForbidden},
-		{name: "statsviz websocket", host: "unknown.example", path: "/debug/statsviz/ws", status: http.StatusForbidden},
-		{name: "whole mux", host: "unknown.example", path: "/", status: http.StatusForbidden},
-		{name: "metrics any host", host: "unknown.example", path: "/metrics", status: http.StatusOK},
-		{name: "metrics empty host", host: "", path: "/metrics", status: http.StatusOK},
-		{name: "metrics query", host: "unknown.example", path: "/metrics?x=1", status: http.StatusOK},
-		{name: "metrics slash", host: "unknown.example", path: "/metrics/", status: http.StatusForbidden},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.path, nil)
-			req.Host = tt.host
-			req.RemoteAddr = "127.0.0.1:1234"
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-
-			assert.Equal(t, tt.status, rec.Code)
-			assert.Equal(t, "DENY", rec.Header().Get("X-Frame-Options"))
-
-			if tt.status == http.StatusForbidden {
-				assert.Contains(t, rec.Body.String(), "localhost")
-			}
-		})
-	}
-}
-
-// TestDebugConfigRedacts: /debug/config is the configuration as
-// config.Marshal writes it, without credentials; the running values keep
-// theirs.
-func TestDebugConfigRedacts(t *testing.T) {
-	app := createTestApp(t)
-	app.cfg.ServerURL = "https://marker-user:marker-pass@localhost:8080"
-	app.cfg.CLI.Address = "https://marker-cli@cli.example.com"
-	app.cfg.DNSConfig.Nameservers.Global = []string{"1.1.1.1", "https://marker-dns-user:marker-dns-pass@dns.example.com/q"}
-	app.cfg.DNSConfig.Nameservers.Split = map[string][]string{"corp.example.com": {"https://marker-split@dns.example.com/q"}}
-	app.cfg.Database.Postgres.Pass = "marker-pg-pass"
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/config", nil)
-	req.Host = "localhost"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	app.debugHTTPServer().Handler.ServeHTTP(rec, req)
-
-	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-	assert.NotContains(t, rec.Body.String(), "marker")
-	assert.Contains(t, rec.Body.String(), `"server_url":"https://localhost:8080"`)
-	assert.Contains(t, rec.Body.String(), `"global":["1.1.1.1","https://dns.example.com/q"]`)
-	assert.Contains(t, app.cfg.ServerURL, "marker-pass")
-}
 
 // TestNewHeadscaleDNSProvider pins that startup builds the provider
 // dns.challenge.provider names, reading its secrets, unless Go set one, and
@@ -181,7 +86,7 @@ func TestNewHeadscaleDNSProvider(t *testing.T) {
 			cfg.DNSConfig.Certificates.Enabled = tt.certificates
 			cfg.DNSConfig.Challenge = tt.challenge
 
-			app, err := NewHeadscale(&cfg)
+			app, err := NewHeadscale(t.Context(), &cfg)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 
@@ -257,7 +162,7 @@ func TestNewHeadscaleSecrets(t *testing.T) {
 			tmpDir := filepath.Dir(cfg.Noise.PrivateKeyPath)
 			tt.set(&cfg)
 
-			app, err := NewHeadscale(&cfg)
+			app, err := NewHeadscale(t.Context(), &cfg)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				require.ErrorContains(t, err, "readable by the user running headscale")
@@ -281,7 +186,8 @@ func TestNewHeadscaleSecrets(t *testing.T) {
 
 // validConfig is config.Default with a local server URL, its files under a
 // fresh temp dir, the policy in the database, DNS off, and the batcher
-// quick and single-threaded for tests.
+// quick and single-threaded, and the node store batching briefly, for
+// tests.
 func validConfig(t *testing.T) types.Config {
 	t.Helper()
 
@@ -291,6 +197,7 @@ func validConfig(t *testing.T) types.Config {
 
 	cfg := config.Default()
 	cfg.ServerURL = "http://localhost:8080"
+	cfg.AutoUpdate.CheckVersions = false
 	cfg.Noise.PrivateKeyPath = filepath.Join(dir, "noise_private.key")
 	cfg.Database.Type = types.DatabaseSqlite
 	cfg.Database.Sqlite.Path = filepath.Join(dir, "headscale_test.db")
@@ -302,6 +209,8 @@ func validConfig(t *testing.T) types.Config {
 	cfg.DNSConfig.BaseDomain = ""
 	cfg.Tuning.BatchChangeDelay = 100 * time.Millisecond
 	cfg.Tuning.BatcherWorkers = 1
+	cfg.Tuning.NodeStoreBatchSize = state.TestBatchSize
+	cfg.Tuning.NodeStoreBatchTimeout = state.TestBatchTimeout
 
 	return cfg
 }
@@ -322,7 +231,7 @@ func TestNewHeadscaleRejectsInvalidConfig(t *testing.T) {
 			cfg := validConfig(t)
 			tt.set(&cfg)
 
-			_, err := NewHeadscale(&cfg)
+			_, err := NewHeadscale(t.Context(), &cfg)
 			require.ErrorContains(t, err, tt.key)
 			require.ErrorIs(t, err, types.ErrConfig)
 
@@ -354,7 +263,7 @@ func TestNewHeadscaleRejectsSharedKey(t *testing.T) {
 	t.Run("go", func(t *testing.T) {
 		cfg, dir := shared(t)
 
-		_, err := NewHeadscale(&cfg)
+		_, err := NewHeadscale(t.Context(), &cfg)
 		require.ErrorContains(t, err, "derp.server.private_key_path must differ from noise.private_key_path")
 
 		entries, err := os.ReadDir(dir)
@@ -368,7 +277,7 @@ func TestNewHeadscaleRejectsSharedKey(t *testing.T) {
 
 		t.Chdir(dir)
 
-		_, err := NewHeadscale(&cfg)
+		_, err := NewHeadscale(t.Context(), &cfg)
 		require.ErrorContains(t, err, "derp.server.private_key_path must differ from noise.private_key_path")
 
 		entries, err := os.ReadDir(dir)
@@ -386,7 +295,7 @@ func TestNewHeadscaleRejectsSharedKey(t *testing.T) {
 		l, err := config.Load(filepath.Join(dir, "config.yaml"), true, nil)
 		require.NoError(t, err)
 
-		_, err = NewHeadscale(l.Config)
+		_, err = NewHeadscale(t.Context(), l.Config)
 		require.ErrorContains(t, err, "derp.server.private_key_path must differ from noise.private_key_path")
 
 		entries, err := os.ReadDir(dir)
@@ -402,14 +311,13 @@ func TestNewHeadscaleWarnsBeforeRejecting(t *testing.T) {
 	buf := captureLog(t, zerolog.WarnLevel)
 
 	cfg := validConfig(t)
-	v4 := netip.MustParsePrefix("10.0.0.0/8")
-	cfg.Prefixes.V4 = &v4
+	cfg.DNSConfig.Nameservers.Global = []string{"https://dns.example.com:port"}
 	cfg.Tuning.BatchChangeDelay = 0
 
 	warnings := config.Warnings(&cfg)
 	require.NotEmpty(t, warnings)
 
-	_, err := NewHeadscale(&cfg)
+	_, err := NewHeadscale(t.Context(), &cfg)
 	require.ErrorContains(t, err, "tuning.batch_change_delay must be positive")
 	assert.Len(t, buf.entries(t, warnings[0]), 1)
 }
@@ -425,149 +333,138 @@ func TestNewHeadscaleGoOnlyProvider(t *testing.T) {
 	cfg.DNSConfig.Certificates.Enabled = true
 	cfg.DNSConfig.Challenge.Provider = provider
 
-	app, err := NewHeadscale(&cfg)
+	app, err := NewHeadscale(t.Context(), &cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = app.state.Close() })
 
 	assert.Same(t, provider, cfg.DNSProvider())
 }
 
-// TestDERPRefreshDoesNotBlockScheduledTasks: a DERP refresh stuck on an
-// unreachable source leaves the other scheduled tasks running.
-func TestDERPRefreshDoesNotBlockScheduledTasks(t *testing.T) {
-	requested := make(chan struct{}, 1)
-	release := make(chan struct{})
-	stuck := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case requested <- struct{}{}:
-		default:
-		}
-
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	t.Cleanup(stuck.Close)
-	t.Cleanup(func() { close(release) })
-
-	app := createTestApp(t, func(c *types.Config) {
-		c.DERP.URLs = []types.HTTPURL{types.HTTPURL(stuck.URL)}
-		c.DERP.AutoUpdate = true
-		c.DERP.UpdateFrequency = time.Millisecond
-	})
-
-	records := filepath.Join(t.TempDir(), "records.json")
-	require.NoError(t, os.WriteFile(records, []byte("[]"), 0o600))
-
-	var err error
-
-	app.extraRecordMan, err = dns.NewExtraRecordsManager(records)
-	require.NoError(t, err)
-
-	go app.extraRecordMan.Run()
-
-	t.Cleanup(app.extraRecordMan.Close)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-
-	go app.scheduledTasks(ctx)
-
-	select {
-	case <-requested:
-	case <-time.After(10 * time.Second):
-		t.Fatal("no DERP refresh started")
-	}
-
-	require.NoError(t, os.WriteFile(records, []byte(`[{"name":"a.example.com","type":"A","value":"100.64.0.1"}]`), 0o600))
-
-	assert.Eventually(t, func() bool { return app.cfg.HasExtraRecord("a.example.com") }, 10*time.Second, 50*time.Millisecond,
-		"extra records not reloaded while the DERP refresh is stuck")
-}
-
-// serveTestConfig is validConfig serving on loopback and a unix socket, with
-// the embedded DERP server and its STUN listener on stunAddr.
-func serveTestConfig(t *testing.T, stunAddr string) *types.Config {
+// openFiles counts this process's descriptors open on path or its SQLite
+// side files. Linux only.
+func openFiles(t *testing.T, path string) int {
 	t.Helper()
 
-	cfg := validConfig(t)
-	dir := filepath.Dir(cfg.Noise.PrivateKeyPath)
-	cfg.Addr = "127.0.0.1:0"
-	cfg.UnixSocket = filepath.Join(dir, "hs.sock")
-	cfg.DERP.URLs = nil
-	cfg.DERP.Server = types.DERPServerConfig{
-		Enabled:                            true,
-		AutomaticallyAddEmbeddedDerpRegion: true,
-		PrivateKeyPath:                     filepath.Join(dir, "derp.key"),
-		RegionID:                           999,
-		RegionCode:                         "test",
-		STUNAddr:                           types.ListenAddr(stunAddr),
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc/self/fd")
 	}
 
-	return &cfg
+	fds, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+
+	n := 0
+
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if err == nil && strings.HasPrefix(target, path) {
+			n++
+		}
+	}
+
+	return n
 }
 
-// A component that cannot start must hand its error back to Serve so the
-// deferred shutdown runs; log.Fatal used to exit the process and skip it.
-// https://github.com/juanfont/headscale/issues/3499
-func TestServeReturnsSTUNBindError(t *testing.T) {
-	taken, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	require.NoError(t, err)
+// TestNewHeadscaleClosesTheDatabaseOnError: a startup that fails after the
+// database opened closes it, so nothing keeps the file or its lock.
+// https://github.com/juanfont/headscale/issues/1747
+func TestNewHeadscaleClosesTheDatabaseOnError(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(t *testing.T, cfg *types.Config)
+	}{
+		{
+			// Fails in NewState, after migrations.
+			name: "invalid policy",
+			edit: func(t *testing.T, cfg *types.Config) {
+				t.Helper()
 
-	defer taken.Close()
+				path := filepath.Join(t.TempDir(), "policy.hujson")
+				require.NoError(t, os.WriteFile(path, []byte(`{"acls": [{"action": "nope"}]}`), 0o600))
 
-	app, err := NewHeadscale(serveTestConfig(t, taken.LocalAddr().String()))
-	require.NoError(t, err)
+				cfg.Policy.Mode = types.PolicyModeFile
+				cfg.Policy.Path = path
+			},
+		},
+		{
+			// Fails in NewHeadscale, after NewState.
+			name: "unavailable OIDC",
+			edit: func(t *testing.T, cfg *types.Config) {
+				t.Helper()
 
-	err = app.Serve(t.Context())
-	require.ErrorIs(t, err, syscall.EADDRINUSE)
+				issuer := httptest.NewServer(http.NotFoundHandler())
+				t.Cleanup(issuer.Close)
 
-	var bindErr *types.ListenerBindError
-	require.ErrorAs(t, err, &bindErr)
+				cfg.OIDC.Issuer = types.HTTPURL(issuer.URL)
+				cfg.OIDC.ClientID = "id"
+				cfg.OIDC.ClientSecret = "secret"
+				cfg.OIDC.OnlyStartIfOIDCIsAvailable = true
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validConfig(t)
+			tt.edit(t, &cfg)
+
+			_, err := NewHeadscale(t.Context(), &cfg)
+			require.Error(t, err)
+
+			assert.Zero(t, openFiles(t, cfg.Database.Sqlite.Path), "database still open")
+		})
+	}
 }
 
-// Cancelling the context must run the graceful shutdown and return nil, so
-// an embedder can stop Serve without sending the process a signal.
-func TestServeStopsOnContextCancel(t *testing.T) {
-	cfg := serveTestConfig(t, "127.0.0.1:0")
+// TestNewHeadscaleTwiceWithVerifyClients: the derpverify scheme lives on the
+// process-wide default transport; a second server in one process, as an
+// embedder or a test makes, must not panic registering it again.
+func TestNewHeadscaleTwiceWithVerifyClients(t *testing.T) {
+	for range 2 {
+		cfg := serveTestConfig(t, "127.0.0.1:0")
+		cfg.DERP.Server.VerifyClients = true
 
-	app, err := NewHeadscale(cfg)
-	require.NoError(t, err)
+		require.NotPanics(t, func() {
+			_, err := NewHeadscale(t.Context(), cfg)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestNewHeadscaleStopsOnCancel: a stop signal during startup ends a held
+// OIDC discovery at once, rather than after its timeout or by falling back
+// to CLI login and starting anyway.
+func TestNewHeadscaleStopsOnCancel(t *testing.T) {
+	issuer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(issuer.Close)
+
+	cfg := validConfig(t)
+	cfg.OIDC.Issuer = types.HTTPURL(issuer.URL)
+	cfg.OIDC.ClientID = "id"
+	cfg.OIDC.ClientSecret = "secret"
+	cfg.OIDC.OnlyStartIfOIDCIsAvailable = false
 
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	time.AfterFunc(100*time.Millisecond, cancel)
 
-	served := make(chan error, 1)
+	start := time.Now()
+	_, err := NewHeadscale(ctx, &cfg)
 
-	go func() { served <- app.Serve(ctx) }()
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Zero(t, openFiles(t, cfg.Database.Sqlite.Path), "database still open")
+}
 
-	client := &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return new(net.Dialer).DialContext(ctx, "unix", cfg.UnixSocket)
-		},
-	}}
+// TestNewHeadscaleCancelledBeforeStart: a stop that comes before startup
+// is reported as the stop, and leaves the database closed.
+func TestNewHeadscaleCancelledBeforeStart(t *testing.T) {
+	cfg := validConfig(t)
 
-	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/api/v1/health", nil)
-		require.NoError(c, err)
-
-		res, err := client.Do(req)
-		require.NoError(c, err)
-
-		defer res.Body.Close()
-
-		assert.Equal(c, http.StatusOK, res.StatusCode)
-	}, 10*time.Second, 50*time.Millisecond)
-
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	select {
-	case err := <-served:
-		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Serve did not return after its context was cancelled")
-	}
-
-	assert.NoFileExists(t, cfg.UnixSocket)
+	_, err := NewHeadscale(ctx, &cfg)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, openFiles(t, cfg.Database.Sqlite.Path), "database still open")
 }

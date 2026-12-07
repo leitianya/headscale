@@ -2,6 +2,8 @@ package v2
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"iter"
@@ -14,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-json-experiment/json"
 	"github.com/juanfont/headscale/hscontrol/derp"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
@@ -98,6 +99,8 @@ var (
 	ErrGrantMissingIPOrApp             = errors.New("ip and app can not both be empty")
 	ErrGrantIPPortList                 = errors.New("only one port range allowed")
 	ErrGrantViaNotATag                 = errors.New("via can only be a tag")
+	ErrGrantViaNonIPDst                = errors.New("cannot use via with non-IP dsts")
+	ErrGrantViaTailscaleIP             = errors.New("cannot use via with tailscale IPs")
 	ErrProtocolPortInvalidFormat       = errors.New("expected only one colon in Internet protocol and port type")
 	ErrCapNameInvalidForm              = errors.New("capability name must have the form {domain}/{path}")
 	ErrCapNameTailscaleDomain          = errors.New("capability name must not be in the tailscale.com domain")
@@ -177,6 +180,7 @@ var (
 	ErrInvalidAlias                = errors.New("invalid alias format")
 	ErrInvalidAutoApprover         = errors.New("invalid auto approver format")
 	ErrInvalidOwner                = errors.New("invalid owner format")
+	ErrTagOwnerUserWildcard        = errors.New("only tag:name, group:name, role autogroups, or user@domain are allowed")
 	ErrGroupNotDefined             = errors.New("group not found")
 	ErrInvalidGroupMember          = errors.New("invalid group member type")
 	ErrGroupValueNotArray          = errors.New("group value must be an array of users")
@@ -429,6 +433,18 @@ func approvedSubnetRoutes(nodes views.Slice[types.NodeView]) []string {
 	return routes
 }
 
+// approvedSubnetPrefixes is [approvedSubnetRoutes] as prefixes.
+func approvedSubnetPrefixes(nodes views.Slice[types.NodeView]) []netip.Prefix {
+	routes := approvedSubnetRoutes(nodes)
+	prefixes := make([]netip.Prefix, 0, len(routes))
+
+	for _, route := range routes {
+		prefixes = append(prefixes, netip.MustParsePrefix(route))
+	}
+
+	return prefixes
+}
+
 // Username is a string that represents a username, it must contain an @.
 type Username string
 
@@ -480,6 +496,22 @@ func (u *Username) CanBeAutoApprover() bool {
 // If multiple matching users are found, it returns an error indicating multiple users matching.
 // It returns the matched [types.User] and a nil error if exactly one match is found.
 func (u *Username) resolveUser(users types.Users) (types.User, error) {
+	potentialUsers := u.matches(users)
+
+	if len(potentialUsers) == 0 {
+		return types.User{}, fmt.Errorf("%w: token %q", ErrUserNotFound, u.String())
+	}
+
+	if len(potentialUsers) > 1 {
+		return types.User{}, fmt.Errorf("%w: token %q found: %s", ErrMultipleUsersFound, u.String(), potentialUsers.String())
+	}
+
+	return potentialUsers[0], nil
+}
+
+// matches is every user u names: the one whose provider identifier it is,
+// else every user with it as email, else every user with it as name.
+func (u *Username) matches(users types.Users) types.Users {
 	var emailMatches, nameMatches types.Users
 
 	// At parsetime, we require all usernames to contain an "@" character, if the
@@ -488,13 +520,13 @@ func (u *Username) resolveUser(users types.Users) (types.User, error) {
 	// usernames to be stored with the "@".
 	uTrimmed := strings.TrimSuffix(u.String(), "@")
 	if uTrimmed == "" {
-		return types.User{}, fmt.Errorf("%w: token %q", ErrUserNotFound, u.String())
+		return nil
 	}
 
 	for _, user := range users {
 		if user.ProviderIdentifier.Valid && user.ProviderIdentifier.String == uTrimmed {
 			// Prioritize ProviderIdentifier match and exit early
-			return user, nil
+			return types.Users{user}
 		}
 
 		if user.Email == uTrimmed {
@@ -506,20 +538,11 @@ func (u *Username) resolveUser(users types.Users) (types.User, error) {
 		}
 	}
 
-	potentialUsers := emailMatches
-	if len(potentialUsers) == 0 {
-		potentialUsers = nameMatches
+	if len(emailMatches) > 0 {
+		return emailMatches
 	}
 
-	if len(potentialUsers) == 0 {
-		return types.User{}, fmt.Errorf("%w: token %q", ErrUserNotFound, u.String())
-	}
-
-	if len(potentialUsers) > 1 {
-		return types.User{}, fmt.Errorf("%w: token %q found: %s", ErrMultipleUsersFound, u.String(), potentialUsers.String())
-	}
-
-	return potentialUsers[0], nil
+	return nameMatches
 }
 
 func (u *Username) Resolve(_ *Policy, users types.Users, nodes views.Slice[types.NodeView]) (ResolvedAddresses, error) {
@@ -1522,6 +1545,12 @@ func (g *Groups) UnmarshalJSON(b []byte) error {
 			if isGroup(u) {
 				return fmt.Errorf("groups[%q]: %q: %w", key, u, ErrGroupMembersCannotBeRecursive)
 			}
+
+			// SaaS takes a domain's users as a source or destination,
+			// never as the members of a group.
+			if strings.HasPrefix(u, "user:*@") {
+				return fmt.Errorf("groups[%q]: %q: %w", key, u, ErrInvalidGroupMember)
+			}
 		}
 	}
 
@@ -2500,6 +2529,42 @@ var tailscaleCapAllowlist = map[peercap.Cap]bool{
 	peercap.Cap("tailscale.com/cap/tailsql"): true,
 }
 
+// validateViaDestinations refuses what SaaS refuses as the destination of a
+// grant with via: only routable prefixes and autogroup:internet can be
+// steered through a router, and a node's own address is not routed. The
+// 4via6 range is the one part of the Tailscale ranges a router serves.
+func validateViaDestinations(hosts Hosts, destinations Aliases) error {
+	for _, dst := range destinations {
+		var pfx netip.Prefix
+
+		switch d := dst.(type) {
+		case *Prefix:
+			pfx = netip.Prefix(*d)
+		case *Host:
+			pfx = netip.Prefix(hosts[*d])
+		case *AutoGroup:
+			if !d.Is(AutoGroupInternet) {
+				return ErrGrantViaNonIPDst
+			}
+
+			continue
+		default:
+			return ErrGrantViaNonIPDst
+		}
+
+		if !pfx.IsValid() || tsaddr.TailscaleViaRange().Contains(pfx.Addr()) &&
+			pfx.Bits() >= tsaddr.TailscaleViaRange().Bits() {
+			continue
+		}
+
+		if pfx.Overlaps(tsaddr.CGNATRange()) || pfx.Overlaps(tsaddr.TailscaleULARange()) {
+			return ErrGrantViaTailscaleIP
+		}
+	}
+
+	return nil
+}
+
 // validateGrantSrcDstCombination validates [Grant]-specific source/destination
 // combinations. [Grant]s are stricter than [ACL]s: wildcard (*) sources are NOT
 // allowed with autogroup:self destinations because * includes tags, and tags
@@ -2929,6 +2994,13 @@ func (p *Policy) validate() error {
 			}
 		}
 
+		if len(grant.Via) > 0 {
+			err := validateViaDestinations(p.Hosts, grant.Destinations)
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+
 		// Validate grant-specific source/destination combinations.
 		// Grants are stricter than ACLs: wildcard (*) src with autogroup:self
 		// dst is rejected because * includes tags, and tags cannot use
@@ -3021,6 +3093,11 @@ func (p *Policy) validate() error {
 				if _, ok := p.TagOwners[*tagOwner]; !ok {
 					errs = append(errs, fmt.Errorf("tagOwners[%q]: %q: %w",
 						string(tag), string(*tagOwner), ErrUndefinedTagReference))
+				}
+			case *Username:
+				if strings.HasPrefix(string(*tagOwner), "user:*@") {
+					errs = append(errs, fmt.Errorf("tagOwners[%q]: %q: %w",
+						string(tag), string(*tagOwner), ErrTagOwnerUserWildcard))
 				}
 			}
 		}
@@ -3443,38 +3520,44 @@ func unmarshalPolicy(b []byte) (*Policy, error) {
 	// callers store b as written.
 	ast, err := hujson.Parse(bytes.Clone(b))
 	if err != nil {
-		return nil, fmt.Errorf("parsing HuJSON: %w", err)
+		return nil, fmt.Errorf("parsing HuJSON: %w", hujsonPlaced(err))
 	}
 
 	stripMetadataMembers(&ast)
 	ast.Standardize()
 
 	if err = json.Unmarshal(ast.Pack(), &policy, policyJSONOpts...); err != nil { //nolint:noinlineerr
+		// Where the decoder met it, through the decodes that types start of
+		// their own bytes.
+		ptr, off := decoderPlace(err)
+
+		if errors.Is(err, jsontext.ErrDuplicateName) {
+			return nil, fmt.Errorf("parsing policy from bytes: %w", duplicatePlaced(b, err, ptr, off))
+		}
+
 		if serr, ok := errors.AsType[*json.SemanticError](err); ok {
 			if errors.Is(serr.Err, json.ErrUnknownName) {
-				ptr := serr.JSONPointer
 				name := ptr.LastToken()
 
-				return nil, fmt.Errorf("%w: %q", ErrUnknownField, name)
+				return nil, atPointer(fmt.Errorf("%w: %q", ErrUnknownField, name), ptr)
 			}
 
 			// Non-tag entries in grant.via surface as type errors on
 			// []Tag; rephrase to the wire-compatible body.
 			if strings.Contains(string(serr.JSONPointer), "/via/") {
-				return nil, ErrGrantViaNotATag
+				return nil, atPointer(ErrGrantViaNotATag, serr.JSONPointer)
 			}
 
 			// Non-ASCII tag-name failures surface from Tag.Validate
 			// at unmarshal time. Reshape to `tagOwners["tag:X"]: …`.
 			if errors.Is(serr.Err, ErrTagNameMustStartWithLetter) {
-				ptr := serr.JSONPointer
 				name := ptr.LastToken()
 
-				return nil, fmt.Errorf("tagOwners[%q]: %w", name, ErrTagNameMustStartWithLetter)
+				return nil, atPointer(fmt.Errorf("tagOwners[%q]: %w", name, ErrTagNameMustStartWithLetter), ptr)
 			}
 		}
 
-		return nil, fmt.Errorf("parsing policy from bytes: %w", err)
+		return nil, fmt.Errorf("parsing policy from bytes: %w", semanticPlaced(err))
 	}
 
 	if err := policy.validate(); err != nil { //nolint:noinlineerr
@@ -3572,27 +3655,27 @@ func validateTests(pol *Policy, tests []PolicyTest) error {
 
 	for i, t := range tests {
 		if len(t.Accept) == 0 && len(t.Deny) == 0 {
-			errs = append(errs, fmt.Errorf("test %d: %w", i, ErrTestEmptyAssertions))
+			errs = append(errs, testEntryErr("tests", i, "", ErrTestEmptyAssertions))
 		}
 
 		if t.Proto != "" &&
 			t.Proto != ProtocolNameTCP &&
 			t.Proto != ProtocolNameUDP &&
 			t.Proto != ProtocolNameSCTP {
-			errs = append(errs, fmt.Errorf("test %d: %w: %q", i, ErrTestProtocolNotAllowed, t.Proto))
+			errs = append(errs, testEntryErr("tests", i, "", fmt.Errorf("%w: %q", ErrTestProtocolNotAllowed, t.Proto)))
 		}
 
 		for _, dst := range t.Accept {
 			err := validateTestDestination(pol, dst)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("test %d, accept %q: %w", i, dst, err))
+				errs = append(errs, testEntryErr("tests", i, fmt.Sprintf("accept %q", dst), err))
 			}
 		}
 
 		for _, dst := range t.Deny {
 			err := validateTestDestination(pol, dst)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("test %d, deny %q: %w", i, dst, err))
+				errs = append(errs, testEntryErr("tests", i, fmt.Sprintf("deny %q", dst), err))
 			}
 		}
 	}
@@ -3653,21 +3736,21 @@ func validateSSHTests(pol *Policy, tests []SSHPolicyTest) error {
 
 	for i, t := range tests {
 		if t.Src == nil {
-			errs = append(errs, fmt.Errorf("sshTest %d: %w", i, ErrSSHTestEmptySrc))
+			errs = append(errs, testEntryErr("sshTests", i, "", ErrSSHTestEmptySrc))
 		} else if isAddressRange(pol, t.Src) {
 			// Tailscale SaaS refuses a range: a test speaks for one source.
-			errs = append(errs, fmt.Errorf("sshTest %d: %w %q",
-				i, ErrSSHTestSrcDisallowedElement, t.Src.String()))
+			errs = append(errs, testEntryErr("sshTests", i, "",
+				fmt.Errorf("%w %q", ErrSSHTestSrcDisallowedElement, t.Src.String())))
 		}
 
 		if len(t.Dst) == 0 {
-			errs = append(errs, fmt.Errorf("sshTest %d: %w", i, ErrSSHTestEmptyDst))
+			errs = append(errs, testEntryErr("sshTests", i, "", ErrSSHTestEmptyDst))
 		}
 
 		for _, dst := range t.Dst {
 			err := validateSSHTestDestination(pol, dst)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("sshTest %d: %w", i, err))
+				errs = append(errs, testEntryErr("sshTests", i, "", err))
 			}
 		}
 	}

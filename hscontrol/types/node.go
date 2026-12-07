@@ -1,6 +1,9 @@
 package types
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,6 +169,13 @@ type Node struct {
 
 	RegisterMethod string
 
+	// CreatedByUserID is the user whose key or login last registered the
+	// node in place, as Tailscale keeps a device's user: the maker of a tagged
+	// node's key, or the user who took the node back. An admin's tag change
+	// keeps it. Nil when unknown: the node is older than the column, its key
+	// was an OAuth client's, or that user was deleted.
+	CreatedByUserID *uint `gorm:"column:created_by_user_id"`
+
 	// Tags is the definitive owner for tagged nodes.
 	// When non-empty, the node is "tagged" and tags define its identity.
 	// Empty for user-owned nodes.
@@ -260,6 +270,16 @@ func (ns Nodes) ViewSlice() views.Slice[NodeView] {
 	return views.SliceOf(vs)
 }
 
+// RenameNodeCommand and ExpireNodeCommand are the CLI commands the server
+// names to fix a node; the CLI's tests check that they parse.
+func RenameNodeCommand(id NodeID) string {
+	return fmt.Sprintf("headscale nodes set %d --name <name>", id)
+}
+
+func ExpireNodeCommand(id NodeID) string {
+	return fmt.Sprintf("headscale nodes expire %d", id)
+}
+
 // IsExpired returns whether the node registration has expired.
 func (node *Node) IsExpired() bool {
 	return node.IsExpiredAt(time.Now())
@@ -332,7 +352,8 @@ func (node *Node) IsTagged() bool {
 }
 
 // IsUserOwned returns true if node is owned by a user (not tagged).
-// Tagged nodes may have a UserID for "created by" tracking, but the tag is the owner.
+// Tags own a tagged node, so it has no UserID; who registered it is
+// CreatedByUserID, which never makes it the user's.
 func (node *Node) IsUserOwned() bool {
 	return !node.IsTagged()
 }
@@ -381,6 +402,18 @@ func (node *Node) Prefixes() []netip.Prefix {
 // rules reach the internet.
 func (node *Node) ExitRoutes() []netip.Prefix {
 	return node.approvedRoutes(true)
+}
+
+// OfferedExitRoutes returns the exit routes peers are given: both or none.
+// Tailscale offers a node approved for one address family as an exit node to
+// no one, though it still serves the rules its route covers.
+func (node *Node) OfferedExitRoutes() []netip.Prefix {
+	routes := node.ExitRoutes()
+	if len(routes) != len(tsaddr.ExitRoutes()) {
+		return nil
+	}
+
+	return routes
 }
 
 // IsExitNode reports whether the node has any approved exit routes.
@@ -516,6 +549,7 @@ func (node *Node) CanAccessRoutes(
 
 	ips := node.IPs()
 	subnetRoutes := node.SubnetRoutes()
+	isExit := node.IsExitNode()
 	sides := make([]struct{ isSrc, isDst bool }, len(matchers))
 
 	for i, m := range matchers {
@@ -528,9 +562,11 @@ func (node *Node) CanAccessRoutes(
 
 		// Reverse: traffic from the route's subnet is destined for
 		// this node's subnets; the router needs the route for return
-		// traffic.
+		// traffic. An exit node serves a rule's internet destinations,
+		// so it is on that side too, as [Node.CanAccess] has it.
 		sides[i].isDst = m.DestsContainsIP(ips...) ||
-			m.DestsOverlapsPrefixes(subnetRoutes...)
+			m.DestsOverlapsPrefixes(subnetRoutes...) ||
+			(isExit && m.DestsIsTheInternet())
 	}
 
 	var result []netip.Prefix
@@ -1121,16 +1157,30 @@ func (nv NodeView) IsTagged() bool {
 
 // ClaimableBy reports whether a login by userID takes this tagged node back
 // as that user's device, rather than adding a device beside it: userID owns
-// or created the key it joined with. Tagging clears a node's user, so a node
-// that joined by login records no former owner and nobody claims it.
+// the key it joined with, or made it when tags owned the key from the start.
+// Tagging clears a node's user, so a node that joined by login records no
+// former owner and nobody claims it.
 func (nv NodeView) ClaimableBy(userID UserID) bool {
 	if !nv.IsTagged() || nv.RegisterMethod() != util.RegisterMethodAuthKey {
 		return false
 	}
 
 	k := nv.AuthKey()
+	if !k.Valid() {
+		return false
+	}
 
-	return k.Valid() && k.UserID().Valid() && UserID(k.UserID().Get()) == userID
+	// A key with an owner speaks for its owner only, whoever made it: the
+	// legacy APIs name the maker of a tagged key here, and a user's key made
+	// by another user's API key must not let that user take the owner's node.
+	if k.UserID().Valid() {
+		return UserID(k.UserID().Get()) == userID
+	}
+
+	// A key that tags owned from the start, as /api/headscale/v0 makes it,
+	// records its maker apart. A user's key whose owner was deleted has no
+	// tags, and nobody claims its node.
+	return k.Tags().Len() > 0 && k.CreatedByUserID().Valid() && UserID(k.CreatedByUserID().Get()) == userID
 }
 
 // IsExpired returns whether the node registration has expired.
@@ -1159,6 +1209,58 @@ func (nv NodeView) KeyExpiry() (time.Time, bool) {
 	}
 
 	return nv.Expiry().GetOk()
+}
+
+// Revision is a short opaque text that changes when what an admin decides
+// about the node changes: its owner, tags, approved routes, name or key
+// expiry. Nothing the node reports, nor its online state, moves it, so a
+// write guarded by it fails only on a real conflict. It is computed, never
+// stored; the expiry is [NodeView.KeyExpiry], what clients are sent.
+func (nv NodeView) Revision() string {
+	if !nv.Valid() {
+		return ""
+	}
+
+	h := sha256.New()
+	field := func(s string) {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(s)))
+		h.Write([]byte(s))
+	}
+
+	if uid := nv.UserID(); uid.Valid() && !nv.IsTagged() {
+		field(strconv.FormatUint(uint64(uid.Get()), util.Base10))
+	} else {
+		field("")
+	}
+
+	tags := nv.Tags().AsSlice()
+	slices.Sort(tags)
+	field(strings.Join(tags, ","))
+
+	routes := nv.ApprovedRoutes().AsSlice()
+	slices.SortFunc(routes, netip.Prefix.Compare)
+
+	rs := make([]string, len(routes))
+	for i, r := range routes {
+		rs[i] = r.String()
+	}
+
+	field(strings.Join(rs, ","))
+	field(nv.GivenName())
+
+	// PostgreSQL keeps microseconds; a finer time would not survive a
+	// restart, and the revision with it.
+	if exp, ok := nv.KeyExpiry(); ok {
+		exp = exp.Truncate(time.Microsecond)
+		field(strconv.FormatInt(exp.Unix(), util.Base10) + "." + strconv.Itoa(exp.Nanosecond()))
+	} else {
+		field("")
+	}
+
+	// The switch is shown even with no time stored.
+	field(strconv.FormatBool(nv.KeyExpiryDisabled()))
+
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 // Online reports the node's last known connectivity.
@@ -1209,6 +1311,14 @@ func (nv NodeView) ExitRoutes() []netip.Prefix {
 	}
 
 	return nv.ж.ExitRoutes()
+}
+
+func (nv NodeView) OfferedExitRoutes() []netip.Prefix {
+	if !nv.Valid() {
+		return nil
+	}
+
+	return nv.ж.OfferedExitRoutes()
 }
 
 func (nv NodeView) IsExitNode() bool {

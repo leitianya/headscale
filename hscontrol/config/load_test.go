@@ -435,7 +435,7 @@ func TestConfigSourceDottedOverlap(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(tt.file), 0o600))
 
 			for range 50 {
-				_, err := newConfigSource(dir, false, nil)
+				_, err := newConfigSource(dir, false, read{}, nil)
 				require.ErrorContains(t, err, "is set both as")
 				require.ErrorContains(t, err, tt.a)
 				require.ErrorContains(t, err, tt.b)
@@ -451,7 +451,7 @@ func TestConfigSourceDottedKeyAlone(t *testing.T) {
 		[]byte("log.level: debug\ndns:\n  magic_dns: false\ndns.nameservers.global: [1.1.1.1]\n"), 0o600))
 
 	for range 50 {
-		s, err := newConfigSource(dir, false, nil)
+		s, err := newConfigSource(dir, false, read{}, nil)
 		require.NoError(t, err)
 
 		cfg, err := s.decode()
@@ -515,7 +515,7 @@ func TestConfigSourceDottedNoOverlap(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(tt.file), 0o600))
 
 			for range 50 {
-				s, err := newConfigSource(dir, false, nil)
+				s, err := newConfigSource(dir, false, read{}, nil)
 				require.NoError(t, err)
 
 				cfg, err := s.decode()
@@ -536,7 +536,7 @@ func TestConfigSourceShapeErrorsHideValues(t *testing.T) {
 		"list under database.sqlite": "database:\n  sqlite: [marker-secret]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := newConfigSource(writeConfig(t, file), true, nil)
+			_, err := newConfigSource(writeConfig(t, file), true, read{}, nil)
 			require.ErrorContains(t, err, "must be a mapping")
 			assert.NotContains(t, err.Error(), "marker-secret")
 		})
@@ -548,7 +548,7 @@ func TestConfigSourceStrictBeforeExpansion(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("log:\n  format:\n    typo: json\nlog.format: json\n"), 0o600))
 
 	for range 50 {
-		_, err := newConfigSource(dir, false, nil)
+		_, err := newConfigSource(dir, false, read{}, nil)
 		require.ErrorContains(t, err, "unknown configuration key log.format.typo")
 	}
 }
@@ -687,7 +687,7 @@ func decodeInput(t *testing.T, name, content string, env ...string) (*types.Conf
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
 	}
 
-	s, err := newConfigSource(dir, false, env)
+	s, err := newConfigSource(dir, false, read{}, env)
 	require.NoError(t, err)
 
 	return s.decode()
@@ -1269,6 +1269,37 @@ func TestPlainMap(t *testing.T) {
 	assert.NotContains(t, plainProvider, "nothing", "a typed nil is left out")
 }
 
+// TestParseDurationSum: time.ParseDuration adds its components in a uint64
+// that wraps, so a sum past the range came back as a small duration.
+func TestParseDurationSum(t *testing.T) {
+	t.Parallel()
+
+	for _, s := range []string{
+		"9223372036854775808ns9223372036854775808ns",
+		"9223372036854775807ns9223372036854775807ns2ns",
+		"9223372036854775807ns1ns",
+		"-9223372036854775808ns1ns",
+	} {
+		_, err := ParseDuration(s)
+		require.Error(t, err, s)
+	}
+
+	for s, want := range map[string]time.Duration{
+		"9223372036854775807ns":  math.MaxInt64,
+		"-9223372036854775808ns": math.MinInt64,
+		"1h30m":                  90 * time.Minute,
+		"-1h30m":                 -90 * time.Minute,
+		"+1.5h":                  90 * time.Minute,
+		".5s1ms":                 501 * time.Millisecond,
+		"0":                      0,
+		"1d12h":                  36 * time.Hour,
+	} {
+		got, err := ParseDuration(s)
+		require.NoError(t, err, s)
+		require.Equal(t, want, got, s)
+	}
+}
+
 // TestFormatDuration: a duration prints without trailing zero units and
 // parses back to itself.
 func TestFormatDuration(t *testing.T) {
@@ -1379,7 +1410,7 @@ func TestPositionBounded(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		_, err := newConfigSource(path, true, nil)
+		_, err := newConfigSource(path, true, read{}, nil)
 		done <- err
 	}()
 
@@ -2007,6 +2038,21 @@ func TestRemovedKeysAreRejected(t *testing.T) {
 			env:   map[string]string{"HEADSCALE_DATABASE_POSTGRES_PASSWORD_FILE": "/run/secret"},
 			warns: []string{"HEADSCALE_DATABASE_POSTGRES_PASSWORD_FILE was removed", "use HEADSCALE_DATABASE_POSTGRES_PASS=file:<path>"},
 		},
+		{
+			name: "revoked retention",
+			file: "preauth_keys:\n  revoked_retention: 0s\n",
+			want: []string{"preauth_keys was removed", "move preauth_keys.revoked_retention to credentials.revoked_retention"},
+		},
+		{
+			// Variables only warn: the default retention applies.
+			name:  "revoked retention env",
+			env:   map[string]string{"HEADSCALE_PREAUTH_KEYS_REVOKED_RETENTION": "0s"},
+			warns: []string{"HEADSCALE_PREAUTH_KEYS_REVOKED_RETENTION was removed in 0.30; use HEADSCALE_CREDENTIALS_REVOKED_RETENTION"},
+			check: func(t *testing.T, cfg *types.Config) {
+				t.Helper()
+				assert.Equal(t, 168*time.Hour, cfg.Credentials.RevokedRetention)
+			},
+		},
 		// The old NixOS module's settings, which headscale never read.
 		{
 			name: "nixos db password file",
@@ -2609,6 +2655,39 @@ dns:
 			wantZone:      "ts.example.com",
 			wantNoProv:    true,
 			wantResolvers: []string{"9.9.9.9:53", "[2620:fe::fe]:53", "127.0.0.1:5353"},
+		},
+		{
+			name: "google cloud DNS with application default credentials",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: googleclouddns
+      gcp_project: dns-project
+`,
+			wantZone:     "ts.example.com",
+			wantProvider: "*googleclouddns.Provider",
+		},
+		{
+			name: "google cloud DNS settings from environment",
+			yaml: base,
+			env: map[string]string{
+				"HEADSCALE_DNS_CERTIFICATES_ENABLED":           "true",
+				"HEADSCALE_DNS_CHALLENGE_PROVIDER_NAME":        "googleclouddns",
+				"HEADSCALE_DNS_CHALLENGE_PROVIDER_GCP_PROJECT": "dns-project",
+			},
+			wantZone:     "ts.example.com",
+			wantProvider: "*googleclouddns.Provider",
+		},
+		{
+			name: "google cloud DNS requires a project",
+			yaml: base + `  certificates:
+    enabled: true
+  challenge:
+    provider:
+      name: googleclouddns
+`,
+			wantErr: "googleclouddns: missing gcp_project",
 		},
 		{
 			name: "enabled with inline token",
@@ -3751,7 +3830,7 @@ func compatView(cfg *types.Config) compatConfig {
 			Ephemeral: compatEphemeralConfig(cfg.Node.Ephemeral),
 			Routes:    compatRouteConfig{HA: compatHARouteConfig(cfg.Node.Routes.HA)},
 		},
-		PreAuthKeys:         compatPreAuthKeysConfig(cfg.PreAuthKeys),
+		PreAuthKeys:         compatPreAuthKeysConfig(cfg.Credentials),
 		PrefixV4:            cfg.Prefixes.V4,
 		PrefixV6:            cfg.Prefixes.V6,
 		IPAllocation:        string(cfg.Prefixes.Allocation),
@@ -3852,7 +3931,7 @@ func compatView(cfg *types.Config) compatConfig {
 		},
 		LogTail:    compatLogTailConfig(cfg.LogTail),
 		Taildrop:   compatTaildropConfig(cfg.Taildrop),
-		AutoUpdate: compatAutoUpdateConfig(cfg.AutoUpdate),
+		AutoUpdate: compatAutoUpdateConfig{Enabled: cfg.AutoUpdate.Enabled},
 		CLI: compatCLIConfig{
 			Address:  cfg.CLI.Address,
 			Timeout:  cfg.CLI.Timeout,
@@ -4231,6 +4310,14 @@ tailsql:
   state_dir: ""
 `
 
+	const derpServer = `derp:
+  server:
+    enabled: true
+    region_id: 999
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp.key
+`
+
 	tests := []struct {
 		name string
 		file string
@@ -4253,6 +4340,26 @@ tailsql:
 			file: strings.Replace(valid, "type: sqlite", "type: postgres", 1) + "tailsql:\n  enabled: true\n",
 			want: []string{"tailsql.enabled needs database.type sqlite"},
 		},
+		{
+			// Clients read a non-address as "skip this family, no DNS".
+			// https://github.com/juanfont/headscale/issues/3769
+			name: "embedded derp published by a hostname in ipv4",
+			file: valid + derpServer + "    ipv4: derp.example.com\n",
+			want: []string{"derp.server.ipv4 is not an IPv4 address"},
+		},
+		{
+			name: "embedded derp with the address families swapped",
+			file: valid + derpServer + "    ipv4: 2001:db8::1\n    ipv6: 198.51.100.1\n",
+			want: []string{
+				"derp.server.ipv4 is not an IPv4 address",
+				"derp.server.ipv6 is not an IPv6 address",
+			},
+		},
+		{
+			name: "embedded derp with both addresses",
+			file: valid + derpServer + "    ipv4: 198.51.100.1\n    ipv6: 2001:db8::1\n",
+		},
+		{name: "embedded derp left to DNS", file: valid + derpServer},
 		{
 			name: "every rule, in order",
 			file: everyRule,
@@ -4501,6 +4608,15 @@ func FuzzLoad(f *testing.F) {
 		}
 	}
 
+	// Values that loaded into the zero prefix: a mapping and a date.
+	for _, file := range []string{
+		"trusted_proxies: [10.0.0.0/8, {a: }]\n",
+		"trusted_proxies: [10.0.0.0/8, 2026-11-08]\n",
+		"prefixes:\n  v4: 2026-11-08\n",
+	} {
+		f.Add([]byte(file))
+	}
+
 	f.Fuzz(func(t *testing.T, data []byte) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		require.NoError(t, os.WriteFile(path, data, 0o600))
@@ -4628,4 +4744,43 @@ func TestMapKeyCollision(t *testing.T) {
 			requireHidden(t, err, "marker")
 		})
 	}
+}
+
+// TestTextFieldTakesOneValue: a field read from text, such as a CIDR, takes
+// a string, or a number or bool as its text. Anything else YAML makes of a
+// value - a mapping (a word ending in a colon), a list, a date - is refused,
+// not decoded into the zero value; null leaves the field unset.
+func TestTextFieldTakesOneValue(t *testing.T) {
+	for _, tt := range []struct{ value, want string }{
+		{"{a: }", "takes one value, not a list or a mapping"},
+		{"[1]", "takes one value, not a list or a mapping"},
+		{"2026-11-08", "takes text, not a date"},
+		{"2026-11-08T10:00:00Z", "takes text, not a date"},
+		{"2026-11-08 10:00:00", "takes text, not a date"},
+		{"5", "is not a valid CIDR"},
+		{"1.5", "is not a valid CIDR"},
+		{".inf", "is not a valid CIDR"},
+		{"0x10", "is not a valid CIDR"},
+		{"true", "is not a valid CIDR"},
+		{"!!str 5", "is not a valid CIDR"},
+		{"!!binary aGVsbG8=", "is not a valid CIDR"},
+	} {
+		for field, file := range map[string]string{
+			"trusted_proxies": "trusted_proxies: [10.0.0.0/8, " + tt.value + "]\n",
+			"prefixes.v4":     "prefixes:\n  v4: " + tt.value + "\n",
+		} {
+			_, err := Load(writeConfig(t, file), true, nil)
+			require.ErrorContains(t, err, field+" "+tt.want, file)
+		}
+	}
+
+	for _, value := range []string{"{a: }", "2026-11-08"} {
+		_, err := Load(writeConfig(t, "log:\n  level: "+value+"\n"), true, nil)
+		require.ErrorContains(t, err, "log.level takes", value)
+	}
+
+	l, err := Load(writeConfig(t, "trusted_proxies: [10.0.0.0/8, null]\nprefixes:\n  v4: ~\n"), true, nil)
+	require.NoError(t, err)
+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, l.Config.TrustedProxies)
+	require.Equal(t, Default().Prefixes.V4, l.Config.Prefixes.V4)
 }

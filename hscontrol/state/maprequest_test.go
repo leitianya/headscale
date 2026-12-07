@@ -967,6 +967,7 @@ func TestBuildMapRequestChangeResponse(t *testing.T) {
 		name     string
 		delta    mapRequestDelta
 		nodeDERP tailcfg.DERPRegionID
+		noDisco  bool
 
 		wantEmpty     bool
 		wantWholePeer bool
@@ -995,6 +996,13 @@ func TestBuildMapRequestChangeResponse(t *testing.T) {
 		{
 			name:  "disco key and derp clear to zero",
 			delta: mapRequestDelta{discoKeyChanged: true, derpChanged: true, oldDERP: 1, newDERP: 0},
+
+			wantWholePeer: true,
+		},
+		{
+			name:    "disco key cleared",
+			delta:   mapRequestDelta{discoKeyChanged: true},
+			noDisco: true,
 
 			wantWholePeer: true,
 		},
@@ -1041,6 +1049,11 @@ func TestBuildMapRequestChangeResponse(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			current := node.Clone()
 			current.Hostinfo.NetInfo.PreferredDERP = tt.nodeDERP
+
+			if tt.noDisco {
+				current.DiscoKey = key.DiscoPublic{}
+			}
+
 			c := buildMapRequestChangeResponse(node.ID, current.View(), tt.delta)
 
 			if tt.wantEmpty {
@@ -1138,7 +1151,7 @@ func benchMapRequestSetup(b *testing.B, n int) (*State, types.NodeID) {
 	dbPath := b.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(b.Context(), cfg)
 	require.NoError(b, err)
 
 	users := make([]*types.User, 10)
@@ -1174,7 +1187,7 @@ func benchMapRequestSetup(b *testing.B, n int) (*State, types.NodeID) {
 
 	require.NoError(b, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(b.Context(), cfg)
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = s.Close() })
 
@@ -1260,7 +1273,7 @@ func newAutoApproveTestState(
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("aa-user")
@@ -1278,7 +1291,7 @@ func newAutoApproveTestState(
 
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 

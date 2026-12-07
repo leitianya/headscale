@@ -24,7 +24,6 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/dnstype"
-	"tailscale.com/util/dnsname"
 )
 
 const (
@@ -39,10 +38,11 @@ const (
 )
 
 var (
-	errInvalidPKCEMethod         = errors.New("pkce.method must be either 'plain' or 'S256'")
-	errURLSyntax                 = errors.New("invalid URL syntax")
-	ErrNoPrefixConfigured        = errors.New("no IPv4 or IPv6 prefix configured, minimum one prefix is required")
-	ErrInvalidAllocationStrategy = errors.New("invalid prefix allocation strategy")
+	errInvalidPKCEMethod            = errors.New("pkce.method must be either 'plain' or 'S256'")
+	errURLSyntax                    = errors.New("invalid URL syntax")
+	ErrNoPrefixConfigured           = errors.New("no IPv4 or IPv6 prefix configured, minimum one prefix is required")
+	ErrInvalidAllocationStrategy    = errors.New("invalid prefix allocation strategy")
+	ErrPrefixOutsideTailscaleRanges = errors.New("prefix outside the Tailscale ranges")
 )
 
 // DefaultBaseDomain is dns.base_domain's default. `.internal` is reserved
@@ -116,12 +116,13 @@ type RouteConfig struct {
 	HA HARouteConfig `koanf:"ha"`
 }
 
-// PreAuthKeysConfig contains configuration for pre-auth key lifecycle.
-type PreAuthKeysConfig struct {
-	// RevokedRetention is how long a revoked pre-auth key or OAuth client is
-	// kept retrievable before the background collector hard-deletes it. Keys
-	// still backing a node are kept until the node is deleted. A zero or
-	// negative duration disables the collector.
+// CredentialsConfig contains configuration for the end of auth keys, API keys
+// and OAuth clients.
+type CredentialsConfig struct {
+	// RevokedRetention is how long a revoked auth key, API key or OAuth client
+	// is kept readable, with its state revoked, before an hourly job removes
+	// it. An auth key that a node still refers to is kept until the node is
+	// deleted. A zero or negative duration keeps revoked records for ever.
 	RevokedRetention time.Duration `example:"\"720h\"" koanf:"revoked_retention"`
 }
 
@@ -191,7 +192,7 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	// Prefixes are the IP ranges node addresses are allocated from. Keep at
 	// least one of `prefixes.v4` and `prefixes.v6`. Use the Tailscale
 	// ranges, `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, or ranges inside
-	// them: the client assumes them, and other ranges are unsupported.
+	// them: the client assumes them, and headscale refuses other ranges.
 	Prefixes PrefixesConfig `koanf:"prefixes"`
 
 	// Policy is where the access control policy is kept: in a file
@@ -206,9 +207,9 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	// Node covers node key expiry, ephemeral nodes and subnet routes.
 	Node NodeConfig `koanf:"node"`
 
-	// PreAuthKeys covers the cleanup of revoked pre-auth keys. See
-	// [Pre authenticated key](https://headscale.net/stable/ref/registration/#pre-authenticated-key).
-	PreAuthKeys PreAuthKeysConfig `koanf:"preauth_keys"`
+	// Credentials covers the removal of revoked auth keys, API keys and
+	// OAuth clients.
+	Credentials CredentialsConfig `koanf:"credentials"`
 
 	// DERP is the DERP map: the relay servers clients use when they cannot
 	// connect directly, from `derp.urls`, `derp.paths` and the embedded
@@ -268,6 +269,10 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	// [Remote control](https://headscale.net/stable/ref/api/#remote-control).
 	CLI CLIConfig `koanf:"cli"`
 
+	// API covers the HTTP APIs the server answers. See
+	// [API](https://headscale.net/stable/ref/api/).
+	API APIConfig `koanf:"api"`
+
 	// Tuning holds performance settings that rarely need changing.
 	Tuning Tuning `koanf:"tuning"`
 
@@ -289,9 +294,8 @@ type NoiseConfig struct {
 }
 
 // PrefixesConfig are the ranges node IPs are allocated from. At least one
-// is required. Use the Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48)
-// or subsets of them: the client assumes them, and breaks in subtle ways
-// outside them.
+// is required, inside the Tailscale ranges (100.64.0.0/10,
+// fd7a:115c:a1e0::/48), which the client assumes.
 type PrefixesConfig struct {
 	// V4 is the IPv4 range, e.g. `100.64.0.0/10`. Empty gives nodes no IPv4
 	// address. Use a prefix inside `100.64.0.0/10`. A range outside it is not
@@ -829,12 +833,13 @@ type DERPServerConfig struct {
 	// key. It must differ from `noise.private_key_path`.
 	PrivateKeyPath string `example:"\"/var/lib/headscale/derp_server_private.key\"" koanf:"private_key_path" nix:"external"`
 
-	// IPv4 is the server's public IPv4 address, published in the DERP map
-	// so clients reach it without DNS. Empty publishes none.
+	// IPv4 is the server's public IPv4 address. Clients connect to it
+	// instead of resolving the `server_url` hostname. Empty leaves them to
+	// DNS.
 	IPv4 string `example:"\"198.51.100.1\"" koanf:"ipv4"`
 
-	// IPv6 is the server's public IPv6 address, published in the DERP map
-	// so clients reach it without DNS. Empty publishes none.
+	// IPv6 is the server's public IPv6 address, used like
+	// `derp.server.ipv4`.
 	IPv6 string `example:"\"2001:db8::1\"" koanf:"ipv6"`
 
 	// AutomaticallyAddEmbeddedDerpRegion adds the embedded server's region
@@ -878,6 +883,15 @@ type AutoUpdateConfig struct {
 	// chosen locally. Clients store the default they first see, so a
 	// later change reaches only new clients.
 	Enabled bool `koanf:"enabled"`
+
+	// CheckVersions reads the newest stable Tailscale client from
+	// https://pkgs.tailscale.com/stable/?mode=json at start and every six
+	// hours, for the `updateAvailable` of a node in the API. Set it to false
+	// for a server that must not call out, or that cannot reach the
+	// internet; `updateAvailable` is then always false.
+	// `disable_check_updates` is about Headscale's own version and does not
+	// change it.
+	CheckVersions bool `koanf:"check_versions"`
 }
 
 // CLIConfig is how the headscale CLI reaches the server: the local
@@ -896,6 +910,21 @@ type CLIConfig struct {
 
 	// Insecure skips TLS certificate verification of `cli.address`.
 	Insecure bool `koanf:"insecure"`
+}
+
+// APIConfig covers the HTTP APIs.
+type APIConfig struct {
+	// CORS is which web pages in a browser may call the API.
+	CORS CORSConfig `koanf:"cors"`
+}
+
+// CORSConfig lets a web UI on another origin call the API from a browser.
+type CORSConfig struct {
+	// AllowedOrigins are the origins, `scheme://host[:port]`, whose pages
+	// may call `/api/headscale/v0` and `/api/v2` from a browser. Empty sends
+	// no CORS headers. `*` is not accepted: this is an admin API.
+	// `/api/v1` never sends CORS headers.
+	AllowedOrigins []string `example:"[\"https://admin.example.com\"]" koanf:"allowed_origins"`
 }
 
 // PolicyConfig is where the access control policy (ACLs and grants) is
@@ -1012,7 +1041,7 @@ func (c *Config) AbsPath(p string) string {
 // values.
 var URLKeys = []string{
 	"server_url", "cli.address", "dns.nameservers.global", "dns.nameservers.split",
-	"tls.acme.url", "oidc.issuer", "derp.urls",
+	"tls.acme.url", "oidc.issuer", "derp.urls", "api.cors.allowed_origins",
 }
 
 // RedactedURLs returns c with the userinfo of the URLs that URLKeys hold
@@ -1100,11 +1129,6 @@ func (c *Config) ServesRoute(p netip.Prefix) bool {
 
 	return (c.Prefixes.V4 == nil || !c.Prefixes.V4.Contains(addr)) &&
 		(c.Prefixes.V6 == nil || !c.Prefixes.V6.Contains(addr))
-}
-
-// outsideRange reports whether p holds addresses outside r.
-func outsideRange(p, r netip.Prefix) bool {
-	return p.Bits() < r.Bits() || !r.Contains(p.Addr())
 }
 
 // parseResolvers converts nameserver strings into DNS resolvers: an IP is a
@@ -1195,42 +1219,12 @@ func dnsToTailcfgDNS(dns DNSConfig) *tailcfg.DNSConfig {
 	return &cfg
 }
 
-// TailcfgDNSConfig builds the DNS config clients get from DNSConfig and the
-// IP prefixes. It is never nil.
+// TailcfgDNSConfig builds the DNS config clients get from DNSConfig. It is
+// never nil. Clients route reverse lookups for the Tailscale ranges, the only
+// ones node addresses come from, themselves (magicDNSRootDomains in
+// tailscale.com/ipn/ipnlocal), so it adds no reverse routes.
 func (c *Config) TailcfgDNSConfig() *tailcfg.DNSConfig {
-	cfg := dnsToTailcfgDNS(c.DNSConfig)
-	if !cfg.Proxied {
-		return cfg
-	}
-
-	// Clients route reverse lookups for the Tailscale ranges themselves
-	// (magicDNSRootDomains in tailscale.com/ipn/ipnlocal) and SaaS sends
-	// no reverse routes, so only a prefix outside those ranges needs them.
-	var reverse []dnsname.FQDN
-	if v4 := c.Prefixes.V4; v4 != nil && outsideRange(*v4, tsaddr.CGNATRange()) {
-		reverse = append(reverse, util.GenerateIPv4DNSRootDomain(*v4)...)
-	}
-
-	if v6 := c.Prefixes.V6; v6 != nil && outsideRange(*v6, tsaddr.TailscaleULARange()) {
-		reverse = append(reverse, util.GenerateIPv6DNSRootDomain(*v6)...)
-	}
-
-	for _, d := range reverse {
-		// Empty non-nil slice rather than nil: tailcfg.DNSConfig.Clone
-		// and dns.Config.Clone in tailscale drop map entries whose
-		// value is nil (see tailscale.com/tailcfg/tailcfg_clone.go and
-		// tailscale.com/net/dns/dns_clone.go: `if sv == nil { continue }`).
-		// Sending nil here caused the client's wgengine LinkChange:major
-		// handler to clobber /etc/resolv.conf on every tunnel-IP rebind
-		// — the handler reapplies a Clone of lastDNSConfig and the magic
-		// DNS routes vanish, taking the resolver with them for ~6 min
-		// until the next route-changing netmap. Empty slice survives
-		// Clone and carries the same "resolve locally" semantics
-		// ([tailcfg.DNSConfig.Routes] documents the empty-resolver form).
-		cfg.Routes[d.WithoutTrailingDot()] = []*dnstype.Resolver{}
-	}
-
-	return cfg
+	return dnsToTailcfgDNS(c.DNSConfig)
 }
 
 // StartDNS builds the DNS config clients get, from here on changed only by

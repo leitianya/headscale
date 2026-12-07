@@ -26,7 +26,6 @@ import (
 	"time"
 
 	apiv2 "github.com/juanfont/headscale/hscontrol/api/v2"
-	"github.com/juanfont/headscale/hscontrol/mapper"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/stretchr/testify/assert"
@@ -65,6 +64,8 @@ var apiv2CompatSkipReasons = map[string]string{
 
 	"policy-api/P7/0/body": hujsonFormatted,
 	"policy-api/P7/1/body": hujsonFormatted,
+
+	"policy-api/P2/0/v1-verdict": v1EmptyCheckAccepted,
 }
 
 // apiv2CompatNotCompared lists, by key prefix, checks left out: SaaS's
@@ -100,6 +101,7 @@ const (
 	emptyKeyListNull            = "EMPTY_KEY_LIST_NULL: SaaS answers a listing that holds no key with keys null; headscale with []"
 	deletedClientCredentialText = "DELETED_CLIENT_CREDENTIAL_TEXT: SaaS refuses a deleted client's secret and tokens with API token invalid; headscale says invalid client credentials and unauthorized"
 	hujsonFormatted             = "HUJSON_FORMATTED: SaaS stores a HuJSON policy formatted, comments kept; headscale stores the bytes as sent"
+	v1EmptyCheckAccepted        = "V1_EMPTY_CHECK_ACCEPTED: SaaS's validate refuses an empty policy; v1's frozen check accepts it, as 0.29 did, and only a write refuses it"
 )
 
 // SaaS behaviour recorded as it is; following it is the maintainer's call.
@@ -146,6 +148,8 @@ func TestAPIv2ACLCompat(t *testing.T) {
 // API: each write through PUT /api/v1/policy and each validate through
 // /api/v1/policy/check. The verdict, whether the stored policy changed and
 // whether the enforced policy changed must match SaaS's.
+//
+// TODO(0.33): remove with /api/v1.
 func TestAPIV1PolicyVerdictCompat(t *testing.T) {
 	runAPICompat(t, "policy-api", true)
 }
@@ -188,9 +192,10 @@ func runAPICompat(t *testing.T, id string, v1 bool) {
 // ({key:K}, {client:C}, {device:x}, {etag:N}) map to headscale's IDs and
 // ETags as the replay creates them.
 type apiReplay struct {
-	c     *testcapture.Capture
-	app   *Headscale
-	v2    http.Handler
+	c   *testcapture.Capture
+	app *Headscale
+	v2  http.Handler
+	// TODO(0.33): remove with /api/v1, and each use of useV1.
 	v1    http.Handler
 	useV1 bool
 
@@ -233,7 +238,6 @@ func newAPIReplay(t *testing.T, c *testcapture.Capture, useV1 bool) *apiReplay {
 	r := &apiReplay{
 		c:          c,
 		app:        app,
-		v1:         newHumaTestHandler(app),
 		useV1:      useV1,
 		names:      map[string]string{},
 		ids:        map[string]string{},
@@ -247,6 +251,11 @@ func newAPIReplay(t *testing.T, c *testcapture.Capture, useV1 bool) *apiReplay {
 		refusals:   map[string][2][]byte{},
 		aggregates: map[string]map[string][2]map[string]bool{},
 		evaluated:  map[string]bool{},
+	}
+
+	// TODO(0.33): remove with /api/v1.
+	if useV1 {
+		r.v1 = newHumaTestHandler(app)
 	}
 
 	users := map[string]*types.User{}
@@ -277,21 +286,12 @@ func newAPIReplay(t *testing.T, c *testcapture.Capture, useV1 bool) *apiReplay {
 	return r
 }
 
-// newAddressedTestApp is [createTestApp] with address prefixes, so joined
-// nodes get addresses the replayed policies can name.
+// newAddressedTestApp is [createTestApp], whose config gives joined
+// nodes addresses the replayed policies can name.
 func newAddressedTestApp(t *testing.T) *Headscale {
 	t.Helper()
 
-	cfg := validConfig(t)
-
-	app, err := NewHeadscale(&cfg)
-	require.NoError(t, err)
-
-	app.mapBatcher = mapper.NewBatcherAndMapper(&cfg, app.state)
-	app.mapBatcher.Start()
-	t.Cleanup(app.mapBatcher.Close)
-
-	return app
+	return createTestApp(t)
 }
 
 // apiCheck is one rendering of an outcome: SaaS's and headscale's.
@@ -1267,6 +1267,8 @@ func (r *apiReplay) enforcedCheck(t *testing.T, step testcapture.Step, kind, bef
 
 // v1Policy sends a policy write or validate through the v1 API. Writes
 // refused by SaaS only for their If-Match have no v1 form and are not sent.
+//
+// TODO(0.33): remove with /api/v1.
 func (r *apiReplay) v1Policy(t *testing.T, step testcapture.Step, i int, a testcapture.Action) []apiCheck {
 	t.Helper()
 
